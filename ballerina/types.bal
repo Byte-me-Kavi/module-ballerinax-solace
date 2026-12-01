@@ -284,7 +284,10 @@ type CommonConsumerConfiguration record {|
     int transportWindowSize = 255;
     # Acknowledgement threshold as percentage of window size (1-75).
     int ackThreshold = 60;
-    # Acknowledgement timer in seconds (0.02 - 1.5). Disabled by default
+    # Acknowledgement timer in seconds (0.02 - 1.5). Acknowledgements are sent to the broker in batches, when this
+    # timer expires or when `ackThreshold` is reached, whichever comes first. When unset, the Solace API default of
+    # 1 second applies. Messages that the application has acknowledged are redelivered if the connection or process
+    # ends before their acknowledgements are sent
     decimal ackTimer?;
     # Number of reconnection attempts after flow goes down (-1 = infinite)
     int reconnectTries = -1;
