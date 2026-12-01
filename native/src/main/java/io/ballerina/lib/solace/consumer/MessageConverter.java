@@ -29,7 +29,9 @@ import io.ballerina.lib.solace.common.DestinationConverter;
 import io.ballerina.lib.solace.common.PropertyConverter;
 import io.ballerina.lib.solace.observability.SolaceTracingUtil;
 import io.ballerina.runtime.api.creators.ValueCreator;
+import io.ballerina.runtime.api.flags.SymbolFlags;
 import io.ballerina.runtime.api.types.ArrayType;
+import io.ballerina.runtime.api.types.Field;
 import io.ballerina.runtime.api.types.IntersectionType;
 import io.ballerina.runtime.api.types.MapType;
 import io.ballerina.runtime.api.types.RecordType;
@@ -48,6 +50,7 @@ import io.ballerina.runtime.api.values.BTypedesc;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 import static io.ballerina.lib.solace.common.Constants.NATIVE_MESSAGE;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.CORRELATION_ID_KEY;
@@ -94,38 +97,41 @@ public class MessageConverter {
         // Create the Message record
         RecordType messageType = resolveRecordType(expectedType);
         BMap<BString, Object> message = ValueCreator.createRecordValue(messageType);
+        Map<String, Field> fields = messageType.getFields();
 
         // Set delivery mode
-        message.put(DELIVERY_MODE_KEY, StringUtils.fromString(xmlMessage.getDeliveryMode().toString()));
+        putIfDeclared(message, fields, DELIVERY_MODE_KEY,
+                StringUtils.fromString(xmlMessage.getDeliveryMode().toString()));
 
         // Set priority if present (getPriority returns -1 if not set)
         int priority = xmlMessage.getPriority();
         if (priority >= 0) {
-            message.put(PRIORITY_KEY, (long) priority);
+            putIfDeclared(message, fields, PRIORITY_KEY, (long) priority);
         }
 
         // Set time to live (milliseconds converted to decimal seconds)
         long ttl = xmlMessage.getTimeToLive();
         if (ttl > 0) {
-            message.put(TIME_TO_LIVE_KEY, ValueCreator.createDecimalValue(BigDecimal.valueOf(ttl, 3)));
+            putIfDeclared(message, fields, TIME_TO_LIVE_KEY,
+                    ValueCreator.createDecimalValue(BigDecimal.valueOf(ttl, 3)));
         }
 
         // Set application message ID if present
         String appMsgId = xmlMessage.getApplicationMessageId();
         if (appMsgId != null) {
-            message.put(MESSAGE_ID_KEY, StringUtils.fromString(appMsgId));
+            putIfDeclared(message, fields, MESSAGE_ID_KEY, StringUtils.fromString(appMsgId));
         }
 
         // Set application message type if present
         String appMsgType = xmlMessage.getApplicationMessageType();
         if (appMsgType != null) {
-            message.put(MESSAGE_TYPE_KEY, StringUtils.fromString(appMsgType));
+            putIfDeclared(message, fields, MESSAGE_TYPE_KEY, StringUtils.fromString(appMsgType));
         }
 
         // Set correlation ID if present
         String correlationId = xmlMessage.getCorrelationId();
         if (correlationId != null) {
-            message.put(CORRELATION_ID_KEY, StringUtils.fromString(correlationId));
+            putIfDeclared(message, fields, CORRELATION_ID_KEY, StringUtils.fromString(correlationId));
         }
 
         // Set reply-to destination if present
@@ -133,42 +139,42 @@ public class MessageConverter {
         if (replyTo != null) {
             BMap<BString, Object> replyToMap = DestinationConverter.fromJCSMPDestination(replyTo);
             if (replyToMap != null) {
-                message.put(REPLY_TO_KEY, replyToMap);
+                putIfDeclared(message, fields, REPLY_TO_KEY, replyToMap);
             }
         }
 
         // Set sender ID if present
         String senderId = xmlMessage.getSenderId();
         if (senderId != null) {
-            message.put(SENDER_ID_KEY, StringUtils.fromString(senderId));
+            putIfDeclared(message, fields, SENDER_ID_KEY, StringUtils.fromString(senderId));
         }
 
         // Set sender timestamp if present
         Long senderTimestamp = xmlMessage.getSenderTimestamp();
         if (senderTimestamp != null) {
-            message.put(SENDER_TIMESTAMP_KEY, senderTimestamp);
+            putIfDeclared(message, fields, SENDER_TIMESTAMP_KEY, senderTimestamp);
         }
 
         // Set receive timestamp if present (0 means not set)
         long receiveTimestamp = xmlMessage.getReceiveTimestamp();
         if (receiveTimestamp > 0) {
-            message.put(RECEIVE_TIMESTAMP_KEY, receiveTimestamp);
+            putIfDeclared(message, fields, RECEIVE_TIMESTAMP_KEY, receiveTimestamp);
         }
 
         // Set sequence number if present
         Long sequenceNumber = xmlMessage.getSequenceNumber();
         if (sequenceNumber != null) {
-            message.put(SEQUENCE_NUMBER_KEY, sequenceNumber);
+            putIfDeclared(message, fields, SEQUENCE_NUMBER_KEY, sequenceNumber);
         }
 
         // Set redelivered flag
-        message.put(REDELIVERED_KEY, xmlMessage.getRedelivered());
-        message.put(DMQ_ELIGIBLE_KEY, xmlMessage.isDMQEligible());
+        putIfDeclared(message, fields, REDELIVERED_KEY, xmlMessage.getRedelivered());
+        putIfDeclared(message, fields, DMQ_ELIGIBLE_KEY, xmlMessage.isDMQEligible());
 
         try {
             int deliveryCount = xmlMessage.getDeliveryCount();
             if (deliveryCount > 0) {
-                message.put(DELIVERY_COUNT_KEY, (long) deliveryCount);
+                putIfDeclared(message, fields, DELIVERY_COUNT_KEY, (long) deliveryCount);
             }
         } catch (UnsupportedOperationException ignored) {
         }
@@ -176,7 +182,7 @@ public class MessageConverter {
         // Set expiration if present (set by broker only when calculateMessageExpiration is enabled; 0 means not set)
         long expiration = xmlMessage.getExpiration();
         if (expiration > 0) {
-            message.put(EXPIRATION_KEY, expiration);
+            putIfDeclared(message, fields, EXPIRATION_KEY, expiration);
         }
 
         // Set destination this message was published to, if present
@@ -184,41 +190,68 @@ public class MessageConverter {
         if (destination != null) {
             BMap<BString, Object> destinationMap = DestinationConverter.fromJCSMPDestination(destination);
             if (destinationMap != null) {
-                message.put(DESTINATION_KEY, destinationMap);
+                putIfDeclared(message, fields, DESTINATION_KEY, destinationMap);
             }
         }
 
         // Set properties, including any trace-context the broker attached natively.
-        SDTMap sdtProperties = xmlMessage.getProperties();
-        MapType propertiesType = (MapType) TypeUtils.getReferredType(messageType.getFields()
-                .get(PROPERTIES_KEY.getValue()).getFieldType());
-        BMap<BString, Object> properties = sdtProperties != null
-                ? PropertyConverter.sdtMapToBallerina(sdtProperties, propertiesType)
-                : ValueCreator.createMapValue(propertiesType);
-        SolaceTracingUtil.surfaceNativeTraceContext(xmlMessage, properties);
-        surfaceHttpContentHeaders(xmlMessage, properties);
-        if (!properties.isEmpty()) {
-            message.put(PROPERTIES_KEY, properties);
+        if (isDeclared(fields, PROPERTIES_KEY)) {
+            SDTMap sdtProperties = xmlMessage.getProperties();
+            MapType propertiesType = (MapType) TypeUtils.getReferredType(
+                    fields.get(PROPERTIES_KEY.getValue()).getFieldType());
+            BMap<BString, Object> properties = sdtProperties != null
+                    ? PropertyConverter.sdtMapToBallerina(sdtProperties, propertiesType)
+                    : ValueCreator.createMapValue(propertiesType);
+            SolaceTracingUtil.surfaceNativeTraceContext(xmlMessage, properties);
+            surfaceHttpContentHeaders(xmlMessage, properties);
+            if (!properties.isEmpty()) {
+                message.put(PROPERTIES_KEY, properties);
+            }
         }
 
         // Set user data if present
         if (xmlMessage.hasUserData()) {
             byte[] userData = xmlMessage.getUserData();
             if (userData != null && userData.length > 0) {
-                message.put(USER_DATA_KEY, ValueCreator.createArrayValue(userData));
+                putIfDeclared(message, fields, USER_DATA_KEY, ValueCreator.createArrayValue(userData));
             }
         }
 
         // Data-bind and set the payload
-        Type payloadType = TypeUtils.getReferredType(messageType.getFields().get(PAYLOAD_KEY.getValue())
-                .getFieldType());
+        Type payloadType = TypeUtils.getReferredType(fields.get(PAYLOAD_KEY.getValue()).getFieldType());
         Object payload = getPayloadWithIntendedType(xmlMessage, payloadType);
         message.put(PAYLOAD_KEY, payload);
+        requireFields(message, fields);
 
         // Store native message for acknowledgement operations
         message.addNativeData(NATIVE_MESSAGE, xmlMessage);
 
         return message;
+    }
+
+    // A closed subtype of `Message` may leave out any of its optional fields, and its value cannot hold them.
+    private static void putIfDeclared(BMap<BString, Object> message, Map<String, Field> fields, BString key,
+                                      Object value) {
+        if (isDeclared(fields, key)) {
+            message.put(key, value);
+        }
+    }
+
+    // A subtype may make an optional `Message` field required, which the received message need not carry.
+    private static void requireFields(BMap<BString, Object> message, Map<String, Field> fields) {
+        for (Field field : fields.values()) {
+            if (SymbolFlags.isFlagOn(field.getFlags(), SymbolFlags.REQUIRED)
+                    && !message.containsKey(StringUtils.fromString(field.getFieldName()))) {
+                throw new BallerinaSolaceDatabindingException(String.format("Data binding failed: The message has " +
+                        "no '%s', which the requested message type requires", field.getFieldName()));
+            }
+        }
+    }
+
+    // A subtype that includes `*Message` excludes an optional field by redeclaring it as `never`.
+    private static boolean isDeclared(Map<String, Field> fields, BString key) {
+        Field field = fields.get(key.getValue());
+        return field != null && TypeUtils.getReferredType(field.getFieldType()).getTag() != TypeTags.NEVER_TAG;
     }
 
     /**

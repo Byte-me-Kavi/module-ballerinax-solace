@@ -18,6 +18,7 @@
 
 package io.ballerina.lib.solace.common;
 
+import com.solacesystems.jcsmp.XMLMessage;
 import io.ballerina.lib.solace.ModuleUtils;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.creators.ErrorCreator;
@@ -33,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
+import static io.ballerina.lib.solace.common.Constants.NATIVE_MESSAGE;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.PAYLOAD_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.REDELIVERED_KEY;
 
@@ -255,6 +257,9 @@ public class CommonUtils {
     public static boolean isRedelivered(BMap<BString, Object> message) {
         if (message == null) {
             return false;
+        }
+        if (message.getNativeData(NATIVE_MESSAGE) instanceof XMLMessage nativeMessage) {
+            return nativeMessage.getRedelivered();
         }
         return Boolean.TRUE.equals(message.get(REDELIVERED_KEY));
     }
