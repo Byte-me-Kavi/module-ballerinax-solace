@@ -57,6 +57,9 @@ type StringPayloadMessage record {|
 |};
 
 // Producer test queues
+const string DMQ_FLAG_QUEUE = "test/dmq/flag/queue";
+const string DMQ_REJECT_QUEUE = "test/dmq/reject/queue";
+const string DMQ_REJECT_DEAD_MESSAGE_QUEUE = "test/dmq/reject/dmq";
 const string PRODUCER_INIT_QUEUE = "test/producer/init/queue";
 const string PRODUCER_TEXT_QUEUE = "test/producer/text/queue";
 const string PRODUCER_BINARY_QUEUE = "test/producer/binary/queue";

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- [Add the `dmqEligible` field to `solace:Message`, which marks a sent message as eligible for the dead message queue and is set on a received message; where the broker's DMQ settings honour the publisher's flag, a message sent without it is discarded instead of moved to the dead message queue when it is rejected, expires or reaches the maximum redelivery count](https://github.com/ballerina-platform/ballerina-library/issues/9953)
+
 ### Changed
 
 - [Document that when `ackTimer` is unset the Solace API default of 1 second applies, instead of describing it as disabled, and that acknowledged messages are redelivered if the connection or process ends before their acknowledgements are sent](https://github.com/ballerina-platform/ballerina-library/issues/9954)

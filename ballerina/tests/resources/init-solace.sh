@@ -210,6 +210,23 @@ curl -X POST "$SEMP_URL/msgVpns/$VPN/authorizationGroups" \
 create_oauth_profile "test_access_profile" "resource-server"
 create_oauth_profile "test_oidc_profile" "client"
 
+# DMQ eligibility test queues. The VPN honours the publisher's DMQ-eligible flag, as on brokers that set
+# allowDmqEligibleEndpointOverrideEnabled to false, so that only eligible messages reach a dead message queue.
+echo "Creating DMQ eligibility test queues..."
+curl -sf -X PATCH "$SEMP_URL/msgVpns/$VPN" \
+    -u "$AUTH" \
+    -H "Content-Type: application/json" \
+    -d '{"allowDmqEligibleEndpointOverrideEnabled": false}' \
+    >/dev/null || echo "WARNING: Failed to make the VPN honour the publisher's DMQ-eligible flag"
+create_queue "test/dmq/flag/queue"
+create_queue "test/dmq/reject/dmq"
+create_queue "test/dmq/reject/queue"
+curl -sf -X PATCH "$SEMP_URL/msgVpns/$VPN/queues/test%2Fdmq%2Freject%2Fqueue" \
+    -u "$AUTH" \
+    -H "Content-Type: application/json" \
+    -d '{"deadMsgQueue": "test/dmq/reject/dmq"}' \
+    >/dev/null || echo "WARNING: Failed to set the dead message queue of test/dmq/reject/queue"
+
 # Listener test queues
 echo "Creating listener test queues..."
 create_queue "test/listener/autoack/queue"

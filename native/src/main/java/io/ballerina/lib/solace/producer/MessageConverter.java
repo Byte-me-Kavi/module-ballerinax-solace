@@ -39,6 +39,7 @@ import java.math.BigDecimal;
 
 import static io.ballerina.lib.solace.common.MessageFieldConstants.CORRELATION_ID_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.DELIVERY_MODE_KEY;
+import static io.ballerina.lib.solace.common.MessageFieldConstants.DMQ_ELIGIBLE_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.HTTP_CONTENT_ENCODING_PROP;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.HTTP_CONTENT_TYPE_PROP;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.MESSAGE_ID_KEY;
@@ -188,6 +189,10 @@ public class MessageConverter {
             if (userDataBytes.length > 0) {
                 jcsmpMessage.setUserData(userDataBytes);
             }
+        }
+
+        if (message.get(DMQ_ELIGIBLE_KEY) instanceof Boolean dmqEligible) {
+            jcsmpMessage.setDMQEligible(dmqEligible);
         }
 
         // Custom properties (SDTMap)

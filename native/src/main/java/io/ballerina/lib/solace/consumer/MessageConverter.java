@@ -54,6 +54,7 @@ import static io.ballerina.lib.solace.common.MessageFieldConstants.CORRELATION_I
 import static io.ballerina.lib.solace.common.MessageFieldConstants.DELIVERY_COUNT_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.DELIVERY_MODE_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.DESTINATION_KEY;
+import static io.ballerina.lib.solace.common.MessageFieldConstants.DMQ_ELIGIBLE_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.EXPIRATION_KEY;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.HTTP_CONTENT_ENCODING_PROP;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.HTTP_CONTENT_TYPE_PROP;
@@ -162,6 +163,7 @@ public class MessageConverter {
 
         // Set redelivered flag
         message.put(REDELIVERED_KEY, xmlMessage.getRedelivered());
+        message.put(DMQ_ELIGIBLE_KEY, xmlMessage.isDMQEligible());
 
         try {
             int deliveryCount = xmlMessage.getDeliveryCount();
