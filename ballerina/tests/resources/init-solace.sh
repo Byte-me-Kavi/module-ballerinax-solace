@@ -88,8 +88,6 @@ create_queue() {
         2>/dev/null
 }
 
-# Function to create an OAuth2/OIDC authentication profile against the mock IdP.
-# role: "resource-server" (OAuth2 access-token auth) or "client" (OIDC ID-token auth).
 # Applies a SEMP PATCH that the tests depend on, retrying like create_queue and failing the setup if it never succeeds.
 patch_config() {
     local path=$1
@@ -110,6 +108,8 @@ patch_config() {
     exit 1
 }
 
+# Function to create an OAuth2/OIDC authentication profile against the mock IdP.
+# role: "resource-server" (OAuth2 access-token auth) or "client" (OIDC ID-token auth).
 create_oauth_profile() {
     local profile_name=$1 role=$2
     echo "Creating OAuth profile: $profile_name (role: $role)"

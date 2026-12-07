@@ -204,7 +204,7 @@ public class MessageConverter {
                     : ValueCreator.createMapValue(propertiesType);
             SolaceTracingUtil.surfaceNativeTraceContext(xmlMessage, properties);
             surfaceHttpContentHeaders(xmlMessage, properties);
-            // A message without properties has an empty map when the requested type requires one.
+            // No properties on the wire means an empty map, so a type that requires `properties` still binds.
             if (!properties.isEmpty() || !SymbolFlags.isFlagOn(
                     fields.get(PROPERTIES_KEY.getValue()).getFlags(), SymbolFlags.OPTIONAL)) {
                 message.put(PROPERTIES_KEY, properties);
