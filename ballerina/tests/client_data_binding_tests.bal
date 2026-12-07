@@ -356,6 +356,30 @@ function testClientBindRecordExcludingPropertiesWithNever() returns error? {
     test:assertFalse(message.hasKey("properties"), "A field declared as never should not be set");
 }
 
+type RequiredPropertiesMessage record {|
+    *Message;
+    map<Property> properties;
+    string payload;
+|};
+
+@test:Config {
+    groups: ["client", "databinding"],
+    dependsOn: [testClientBindRecordExcludingPropertiesWithNever]
+}
+function testClientBindRequiredPropertiesWithoutProperties() returns error? {
+    check publishToQueue(BINDING_CLIENT_NEVER_FIELD_QUEUE, "without-properties");
+
+    MessageConsumer consumer = check newBindingConsumer(BINDING_CLIENT_NEVER_FIELD_QUEUE);
+    RequiredPropertiesMessage|Error? result = consumer->receive(DEFAULT_RECEIVE_TIMEOUT);
+    check consumer->close();
+    RequiredPropertiesMessage? message = check result;
+    if message is () {
+        test:assertFail("Should receive a message");
+    }
+    test:assertEquals(message.payload, "without-properties");
+    test:assertEquals(message.properties, {});
+}
+
 type RequiredMessageIdMessage record {|
     *Message;
     string messageId;

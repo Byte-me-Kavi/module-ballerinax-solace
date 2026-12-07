@@ -18,6 +18,8 @@
 
 package io.ballerina.lib.solace.observability;
 
+import com.solace.messaging.trace.propagation.MessageTracingSupport;
+import com.solace.messaging.trace.propagation.TraceContextSetter;
 import com.solacesystems.jcsmp.JCSMPFactory;
 import com.solacesystems.jcsmp.SDTMap;
 import com.solacesystems.jcsmp.TextMessage;
@@ -35,6 +37,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import java.util.HexFormat;
 import java.util.Map;
 
 import static io.ballerina.lib.solace.common.Constants.NATIVE_MESSAGE;
@@ -45,6 +48,7 @@ public class SolaceTracingUtilTest {
 
     private static final String NATIVE_TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     private static final String RECORD_TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    private static final String BROKER_TRACEPARENT = "00-5c4a6b8d2e1f4a3b9c8d7e6f5a4b3c2d-1a2b3c4d5e6f7a8b-01";
 
     @BeforeClass
     public void enableW3cPropagation() {
@@ -91,13 +95,42 @@ public class SolaceTracingUtilTest {
                 Map.of("traceparent", NATIVE_TRACEPARENT));
     }
 
+    @Test
+    public void testReadsBrokerTraceContextWhenTypeHasNoProperties() throws Exception {
+        TextMessage nativeMessage = JCSMPFactory.onlyInstance().createMessage(TextMessage.class);
+        setBrokerTraceContext(nativeMessage);
+
+        assertEquals(SolaceTracingUtil.extractTraceContextHeaders(withNativeMessage(nativeMessage)),
+                Map.of("traceparent", BROKER_TRACEPARENT));
+    }
+
+    @Test
+    public void testBrokerTraceContextTakesPrecedenceOverNativeProperties() throws Exception {
+        BMap<BString, Object> message = receivedMessage();
+        setBrokerTraceContext((TextMessage) message.getNativeData(NATIVE_MESSAGE));
+
+        assertEquals(SolaceTracingUtil.extractTraceContextHeaders(message), Map.of("traceparent", BROKER_TRACEPARENT));
+    }
+
     private static BMap<BString, Object> receivedMessage() throws Exception {
         TextMessage nativeMessage = JCSMPFactory.onlyInstance().createMessage(TextMessage.class);
         SDTMap nativeProperties = JCSMPFactory.onlyInstance().createMap();
         nativeProperties.putString("traceparent", NATIVE_TRACEPARENT);
         nativeMessage.setProperties(nativeProperties);
+        return withNativeMessage(nativeMessage);
+    }
+
+    private static BMap<BString, Object> withNativeMessage(TextMessage nativeMessage) {
         BMap<BString, Object> message = ValueCreator.createMapValue();
         message.addNativeData(NATIVE_MESSAGE, nativeMessage);
         return message;
+    }
+
+    private static void setBrokerTraceContext(TextMessage nativeMessage) {
+        String[] parts = BROKER_TRACEPARENT.split("-");
+        TraceContextSetter setter = ((MessageTracingSupport) nativeMessage).contextSetter();
+        setter.setTraceIdBytes16(HexFormat.of().parseHex(parts[1]));
+        setter.setSpanIdBytes8(HexFormat.of().parseHex(parts[2]));
+        setter.setSampled(true);
     }
 }

@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
-- Fail data binding when the requested message type makes an optional `solace:Message` field, such as `messageId`, required and the received message does not carry it, instead of returning a value without that field; on a non-transacted queue or durable topic endpoint in `CLIENT_ACK` mode, the message is rejected
+- Fail data binding when the requested message type makes an optional `solace:Message` field, such as `messageId`, required and the received message does not carry it, instead of returning a value without that field, except `properties`, which is set to an empty map; on a non-transacted queue or durable topic endpoint in `CLIENT_ACK` mode, the message is rejected
 - [Document that when `ackTimer` is unset the Solace API default of 1 second applies, instead of describing it as disabled, and that acknowledged messages are redelivered if the connection or process ends before their acknowledgements are sent](https://github.com/ballerina-platform/ballerina-library/issues/9954)
 
 ## [1.3.0] - 2026-11-27
