@@ -4,6 +4,12 @@ This file contains all the notable changes done to the Ballerina Solace package 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Document that when `ackTimer` is unset the Solace API default of 1 second applies, instead of describing it as disabled, and that acknowledged messages are redelivered if the connection or process ends before their acknowledgements are sent](https://github.com/ballerina-platform/ballerina-library/issues/9954)
+
 ## [1.3.0] - 2026-11-27
 
 ### Fixed

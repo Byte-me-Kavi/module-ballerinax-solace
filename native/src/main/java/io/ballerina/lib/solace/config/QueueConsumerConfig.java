@@ -41,7 +41,8 @@ import java.math.BigDecimal;
  * @param selector                      optional SQL-92 message selector expression for filtering
  * @param transportWindowSize           JCSMP transport window size for flow control (1-255, default 255)
  * @param ackThreshold                  ACK threshold as percentage of window size (1-75, default 60)
- * @param ackTimerInMsecs               ACK timer in milliseconds (20-1500). Disabled (null) by default
+ * @param ackTimerInMsecs               ACK timer in milliseconds (20-1500); null when unset, so the JCSMP default
+ *                                      of 1000 ms applies
  * @param reconnectTries                number of reconnection attempts after flow goes down (-1 = infinite)
  * @param reconnectRetryIntervalInMsecs wait time between reconnection attempts in ms (min 50, default 3000)
  */
