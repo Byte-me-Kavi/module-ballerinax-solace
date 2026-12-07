@@ -90,6 +90,26 @@ create_queue() {
 
 # Function to create an OAuth2/OIDC authentication profile against the mock IdP.
 # role: "resource-server" (OAuth2 access-token auth) or "client" (OIDC ID-token auth).
+# Applies a SEMP PATCH that the tests depend on, retrying like create_queue and failing the setup if it never succeeds.
+patch_config() {
+    local path=$1
+    local body=$2
+
+    for attempt in 1 2 3 4 5; do
+        response=$(curl -s -w '\n%{http_code}' -X PATCH "$SEMP_URL/$path" \
+            -u "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d "$body")
+        if [ "${response##*$'\n'}" = "200" ]; then
+            return
+        fi
+        sleep 3
+    done
+
+    echo "ERROR: Failed to PATCH '$path' with $body after 5 attempts: $response"
+    exit 1
+}
+
 create_oauth_profile() {
     local profile_name=$1 role=$2
     echo "Creating OAuth profile: $profile_name (role: $role)"
@@ -213,19 +233,11 @@ create_oauth_profile "test_oidc_profile" "client"
 # DMQ eligibility test queues. The VPN honours the publisher's DMQ-eligible flag, as on brokers that set
 # allowDmqEligibleEndpointOverrideEnabled to false, so that only eligible messages reach a dead message queue.
 echo "Creating DMQ eligibility test queues..."
-curl -sf -X PATCH "$SEMP_URL/msgVpns/$VPN" \
-    -u "$AUTH" \
-    -H "Content-Type: application/json" \
-    -d '{"allowDmqEligibleEndpointOverrideEnabled": false}' \
-    >/dev/null || echo "WARNING: Failed to make the VPN honour the publisher's DMQ-eligible flag"
+patch_config "msgVpns/$VPN" '{"allowDmqEligibleEndpointOverrideEnabled": false}'
 create_queue "test/dmq/flag/queue"
 create_queue "test/dmq/reject/dmq"
 create_queue "test/dmq/reject/queue"
-curl -sf -X PATCH "$SEMP_URL/msgVpns/$VPN/queues/test%2Fdmq%2Freject%2Fqueue" \
-    -u "$AUTH" \
-    -H "Content-Type: application/json" \
-    -d '{"deadMsgQueue": "test/dmq/reject/dmq"}' \
-    >/dev/null || echo "WARNING: Failed to set the dead message queue of test/dmq/reject/queue"
+patch_config "msgVpns/$VPN/queues/test%2Fdmq%2Freject%2Fqueue" '{"deadMsgQueue": "test/dmq/reject/dmq"}'
 
 # Listener test queues
 echo "Creating listener test queues..."
