@@ -196,7 +196,7 @@ public final class SolaceEventObserver {
     }
 
     private static boolean isObserved() {
-        return ObserveUtils.isMetricsEnabled();
+        return SolaceEventMetricsUtil.metricsEnabled();
     }
 
     String getType() {

@@ -133,11 +133,7 @@ final class AttachedService {
             if (messageListener != null) {
                 messageListener.shutdown(false);
             }
-            try {
-                releaseReceiver();
-            } finally {
-                receiverClosed();
-            }
+            releaseReceiver();
             return;
         }
         try {
@@ -148,23 +144,16 @@ final class AttachedService {
             try {
                 releaseReceiver();
             } finally {
-                try {
-                    receiverClosed();
-                } finally {
-                    thisClose.complete(null);
-                }
+                thisClose.complete(null);
             }
         }
     }
 
-    // Recorded once the receiver is closed: from then on an ack cannot reach the broker, so a message not settled
-    // by now goes back to it
-    private void receiverClosed() {
-        if (messageListener != null) {
-            messageListener.receiverClosed();
-        }
-    }
-
+    /**
+     * Closes the receiver once. The call that closes it records the close for the service's metrics, after the close
+     * returns: until then an ack can still reach the broker. A concurrent call that finds the receiver already being
+     * released records nothing.
+     */
     private void releaseReceiver() throws JCSMPException {
         synchronized (this) {
             if (released) {
@@ -172,17 +161,23 @@ final class AttachedService {
             }
             released = true;
         }
-        if (flow != null) {
-            flow.close();
-        }
-        if (consumer != null) {
-            try {
-                // A closed session's subscriptions are already gone on the broker.
-                if (directTopic != null && session != null && !session.isClosed()) {
-                    removeDirectSubscription();
+        try {
+            if (flow != null) {
+                flow.close();
+            }
+            if (consumer != null) {
+                try {
+                    // A closed session's subscriptions are already gone on the broker.
+                    if (directTopic != null && session != null && !session.isClosed()) {
+                        removeDirectSubscription();
+                    }
+                } finally {
+                    consumer.close();
                 }
-            } finally {
-                consumer.close();
+            }
+        } finally {
+            if (messageListener != null) {
+                messageListener.receiverClosed();
             }
         }
     }

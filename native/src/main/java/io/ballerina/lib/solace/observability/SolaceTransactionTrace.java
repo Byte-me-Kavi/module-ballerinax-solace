@@ -244,7 +244,10 @@ public final class SolaceTransactionTrace {
             return spanSources;
         }
 
-        int operations() {
+        /**
+         * The number of sends and receives the transaction ended with.
+         */
+        public int operations() {
             return operations;
         }
     }

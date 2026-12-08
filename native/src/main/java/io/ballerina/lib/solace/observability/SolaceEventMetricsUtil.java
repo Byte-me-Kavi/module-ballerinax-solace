@@ -55,7 +55,7 @@ final class SolaceEventMetricsUtil {
     private SolaceEventMetricsUtil() {
     }
 
-    private static boolean metricsEnabled() {
+    static boolean metricsEnabled() {
         return metricsEnabledCheck.getAsBoolean();
     }
 

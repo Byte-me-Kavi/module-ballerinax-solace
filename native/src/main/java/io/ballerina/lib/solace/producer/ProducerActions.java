@@ -284,15 +284,8 @@ public class ProducerActions {
             SolaceTransactionTrace transaction = SolaceTransactionTrace.of(producer);
             Map<String, String> sendContext =
                     transaction == null ? null : SolaceEventTracingUtil.traceContextOf(callContext);
-            // Recorded under the transaction's lock, so a commit or rollback on another strand ends the transaction
-            // either before the send or after it is recorded
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(() -> {
-                        xmlProducer.send(finalMessage, finalDestination);
-                        if (transaction != null) {
-                            transaction.published(sendContext);
-                        }
-                    })));
+                    sendTask(eventObserver, xmlProducer, finalMessage, finalDestination, transaction, sendContext)));
 
             if (result instanceof BError bError) {
                 if (tracker != null && finalCorrelationKey != null) {
@@ -352,6 +345,36 @@ public class ProducerActions {
             eventObserver.published(destinationName, destinationKind, false, 0);
             return CommonUtils.createError("Failed to send message", e);
         }
+    }
+
+    /**
+     * The send a publish runs under the transacted session's lock. A send in a transaction is recorded before the
+     * lock is released, so a commit or rollback on another strand ends the transaction either before the send or
+     * after it is recorded.
+     */
+    static CommonUtils.RunnableWithException sendTask(SolaceEventObserver eventObserver,
+                                                      XMLMessageProducer xmlProducer, XMLMessage message,
+                                                      com.solacesystems.jcsmp.Destination destination,
+                                                      SolaceTransactionTrace transaction,
+                                                      Map<String, String> sendContext) {
+        return eventObserver.reachingBroker(() -> {
+            xmlProducer.send(message, destination);
+            if (transaction != null) {
+                transaction.published(sendContext);
+            }
+        });
+    }
+
+    /**
+     * The commit or rollback run under the transacted session's lock. It ends the transaction as its first step, so
+     * a send recorded under the same lock belongs to the transaction the broker commits or rolls back with it.
+     */
+    static CommonUtils.RunnableWithException endTransactionTask(BObject producer,
+                                                                SolaceTransactionTrace.Pending transaction,
+                                                                SolaceEventObserver eventObserver,
+                                                                TransactedSession txSession, boolean commit) {
+        return SolaceTransactionTrace.ending(producer, transaction,
+                eventObserver.reachingBroker(commit ? txSession::commit : txSession::rollback));
     }
 
     /**
@@ -441,8 +464,7 @@ public class ProducerActions {
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    SolaceTransactionTrace.ending(producer, transaction,
-                            eventObserver.reachingBroker(txSession::commit))));
+                    endTransactionTask(producer, transaction, eventObserver, txSession, true)));
             SolaceTransactionTrace.finish(transaction.ended(), callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
@@ -495,8 +517,7 @@ public class ProducerActions {
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    SolaceTransactionTrace.ending(producer, transaction,
-                            eventObserver.reachingBroker(txSession::rollback))));
+                    endTransactionTask(producer, transaction, eventObserver, txSession, false)));
             SolaceTransactionTrace.finish(transaction.ended(), callContext, false, result instanceof BError);
 
             if (result instanceof BError) {
