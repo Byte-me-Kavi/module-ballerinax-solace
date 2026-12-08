@@ -108,6 +108,8 @@ public final class SolaceEventConstants {
     // Span-only outcomes of a commit or rollback
     static final String OUTCOME_COMMITTED = "committed";
     static final String OUTCOME_ROLLED_BACK = "rolled_back";
+    // A commit whose result JCSMP reports as unknown: the broker may or may not have committed it
+    static final String OUTCOME_UNKNOWN = "unknown";
 
     public static final String REASON_VALIDATION_FAILED = "validation_failed";
     public static final String REASON_ACK_FAILED = "ack_failed";

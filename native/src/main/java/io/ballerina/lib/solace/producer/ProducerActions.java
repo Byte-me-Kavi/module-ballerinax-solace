@@ -281,8 +281,18 @@ public class ProducerActions {
             final Long finalCorrelationKey = correlationKey;
             long startNanos = System.nanoTime();
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
+            SolaceTransactionTrace transaction = SolaceTransactionTrace.of(producer);
+            Map<String, String> sendContext =
+                    transaction == null ? null : SolaceEventTracingUtil.traceContextOf(callContext);
+            // Recorded under the transaction's lock, so a commit or rollback on another strand ends the transaction
+            // either before the send or after it is recorded
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(() -> xmlProducer.send(finalMessage, finalDestination))));
+                    eventObserver.reachingBroker(() -> {
+                        xmlProducer.send(finalMessage, finalDestination);
+                        if (transaction != null) {
+                            transaction.published(sendContext);
+                        }
+                    })));
 
             if (result instanceof BError bError) {
                 if (tracker != null && finalCorrelationKey != null) {
@@ -319,11 +329,7 @@ public class ProducerActions {
                     elapsedNanos);
             eventObserver.published(destinationName, destinationKind, true,
                     SolaceEventObserver.payloadSize(jcsmpMessage));
-            Map<String, String> sendContext = SolaceEventTracingUtil.tracePublish(callContext, jcsmpMessage);
-            SolaceTransactionTrace transaction = SolaceTransactionTrace.of(producer);
-            if (transaction != null) {
-                transaction.published(sendContext);
-            }
+            SolaceEventTracingUtil.tracePublish(callContext, jcsmpMessage);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             // A key whose message was never sent would hold close() for its drain timeout. A sent message keeps its
@@ -412,6 +418,7 @@ public class ProducerActions {
     public static BError commit(Environment env, BObject producer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
+        SolaceTransactionTrace.Ended transaction = null;
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -433,9 +440,9 @@ public class ProducerActions {
 
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(producer);
+            transaction = SolaceTransactionTrace.endOf(producer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(txSession::commit)));
+                    SolaceTransactionTrace.capturing(transaction, eventObserver.reachingBroker(txSession::commit))));
             SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
@@ -445,6 +452,9 @@ public class ProducerActions {
 
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            if (e.taskCompleted()) {
+                SolaceTransactionTrace.finish(transaction, callContext, true, e.taskResult() instanceof BError);
+            }
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_COMMIT);
@@ -462,6 +472,7 @@ public class ProducerActions {
     public static BError rollback(Environment env, BObject producer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
+        SolaceTransactionTrace.Ended transaction = null;
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -483,7 +494,7 @@ public class ProducerActions {
 
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(producer);
+            transaction = SolaceTransactionTrace.endOf(producer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
                     eventObserver.reachingBroker(txSession::rollback)));
             SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
@@ -495,6 +506,9 @@ public class ProducerActions {
 
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            if (e.taskCompleted()) {
+                SolaceTransactionTrace.finish(transaction, callContext, false, e.taskResult() instanceof BError);
+            }
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_ROLLBACK);

@@ -91,6 +91,22 @@ public final class SolaceEventTracingUtil {
     }
 
     /**
+     * Returns the trace context of the span of a call, for a transaction to link to, or {@code null}.
+     */
+    public static Map<String, String> traceContextOf(ObserverContext context) {
+        BSpan span = spanOf(context);
+        if (span == null) {
+            return null;
+        }
+        try {
+            return span.extractContextAsHttpHeaders();
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to read the trace context of a Solace call", t);
+            return null;
+        }
+    }
+
+    /**
      * Tags the span of a send with the message it sent. Read after the send: JCSMP stamps the sender timestamp and
      * sequence number while sending.
      *

@@ -19,6 +19,8 @@
 package io.ballerina.lib.solace.observability;
 
 import com.solacesystems.jcsmp.XMLMessage;
+import com.solacesystems.jcsmp.transaction.TransactionResultUnknownException;
+import io.ballerina.lib.solace.common.CommonUtils;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.observability.ObserverContext;
 
@@ -138,6 +140,11 @@ public final class SolaceTransactionTrace {
                 ended.settle(SolaceEventConstants.OUTCOME_ACCEPTED, SolaceEventConstants.NONE);
                 SolaceEventTracingUtil.traceTransaction(callContext, SolaceEventConstants.OUTCOME_COMMITTED, null,
                         ended);
+            } else if (commit && ended.resultUnknown()) {
+                // The broker may have committed: nothing is counted as settled, and the span says so
+                ended.forget();
+                SolaceEventTracingUtil.traceTransaction(callContext, SolaceEventConstants.OUTCOME_UNKNOWN,
+                        SolaceEventConstants.REASON_COMMIT_FAILED, ended);
             } else {
                 String reason = commit ? SolaceEventConstants.REASON_COMMIT_FAILED : SolaceEventConstants.NONE;
                 ended.settle(SolaceEventConstants.OUTCOME_RELEASED, reason);
@@ -150,13 +157,35 @@ public final class SolaceTransactionTrace {
     }
 
     /**
+     * Wraps the blocking commit or rollback so the transaction keeps what JCSMP threw: the connector's error keeps
+     * only its message, and a commit whose result is unknown must not be reported as rolled back.
+     */
+    public static CommonUtils.RunnableWithException capturing(Ended ended, CommonUtils.RunnableWithException task) {
+        if (ended == null) {
+            return task;
+        }
+        return () -> {
+            try {
+                task.run();
+            } catch (Exception e) {
+                ended.failure = e;
+                throw e;
+            }
+        };
+    }
+
+    /**
      * A transaction that a commit or rollback ended.
      */
     public static final class Ended {
 
+        private static final int MAX_CAUSE_DEPTH = 10;
+
         private final List<Received> received;
         private final List<Object> spanSources;
         private final int operations;
+        // What the commit or rollback threw, kept by capturing()
+        private volatile Throwable failure;
 
         private Ended(List<Received> received, List<Object> spanSources, int operations) {
             this.received = received;
@@ -171,6 +200,24 @@ public final class SolaceTransactionTrace {
             for (Received message : received) {
                 message.observer().settledInTransaction(message.message(), outcome, reason);
             }
+        }
+
+        // The messages leave the in-flight count with no outcome, as the broker's decision is not known
+        void forget() {
+            for (Received message : received) {
+                message.observer().settlementUnknown(message.message());
+            }
+        }
+
+        boolean resultUnknown() {
+            Throwable cause = failure;
+            for (int depth = 0; cause != null && depth < MAX_CAUSE_DEPTH; depth++) {
+                if (cause instanceof TransactionResultUnknownException) {
+                    return true;
+                }
+                cause = cause.getCause();
+            }
+            return false;
         }
 
         List<Object> spanSources() {

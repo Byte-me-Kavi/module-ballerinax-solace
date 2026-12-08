@@ -179,11 +179,12 @@ public class CallerActions {
                     "commit() can only be called when the listener connection is transacted. "
                             + "Set transacted = true on the listener configuration to enable transactions.");
         }
+        SolaceTransactionTrace.Ended transaction = null;
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(caller);
+            transaction = SolaceTransactionTrace.endOf(caller);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(txSession::commit)));
+                    SolaceTransactionTrace.capturing(transaction, eventObserver.reachingBroker(txSession::commit))));
             SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_COMMIT);
@@ -191,6 +192,9 @@ public class CallerActions {
             }
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            if (e.taskCompleted()) {
+                SolaceTransactionTrace.finish(transaction, callContext, true, e.taskResult() instanceof BError);
+            }
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_COMMIT);
@@ -214,9 +218,10 @@ public class CallerActions {
                     "rollback() can only be called when the listener connection is transacted. "
                             + "Set transacted = true on the listener configuration to enable transactions.");
         }
+        SolaceTransactionTrace.Ended transaction = null;
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(caller);
+            transaction = SolaceTransactionTrace.endOf(caller);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
                     eventObserver.reachingBroker(txSession::rollback)));
             SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
@@ -226,6 +231,9 @@ public class CallerActions {
             }
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            if (e.taskCompleted()) {
+                SolaceTransactionTrace.finish(transaction, callContext, false, e.taskResult() instanceof BError);
+            }
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ROLLBACK);

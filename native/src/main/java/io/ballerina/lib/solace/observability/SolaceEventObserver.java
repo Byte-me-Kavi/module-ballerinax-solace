@@ -339,7 +339,17 @@ public final class SolaceEventObserver {
     }
 
     private void settle(XMLMessage message, String outcome, String reason, Throwable error) {
-        boolean tracked = untrack(message);
+        boolean tracked;
+        boolean afterClose;
+        synchronized (trackingLock) {
+            tracked = unsettled.remove(message) != null;
+            afterClose = closed;
+        }
+        if (!tracked && afterClose) {
+            // Closing already counted this message as released; a settlement still finishing must not add a second
+            // outcome for it
+            return;
+        }
         if (error == null) {
             SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                     SolaceEventConstants.STAGE_SETTLED, outcome, reason, handlerName(), 1);
@@ -375,6 +385,17 @@ public final class SolaceEventObserver {
         }
         SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                 SolaceEventConstants.STAGE_SETTLED, outcome, reason, handlerName(), 1);
+        reportInflight(-1);
+    }
+
+    /**
+     * Records a message whose transaction ended with an unknown result: the broker may or may not have committed it,
+     * so it leaves the in-flight count without a settlement outcome.
+     */
+    void settlementUnknown(XMLMessage message) {
+        if (!enabled || message == null || settlement != Settlement.TRANSACTED || !untrack(message)) {
+            return;
+        }
         reportInflight(-1);
     }
 

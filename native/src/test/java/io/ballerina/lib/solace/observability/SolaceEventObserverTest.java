@@ -26,6 +26,8 @@ import com.solacesystems.jcsmp.JCSMPTransportException;
 import com.solacesystems.jcsmp.StaleSessionException;
 import com.solacesystems.jcsmp.TextMessage;
 import com.solacesystems.jcsmp.XMLMessage;
+import com.solacesystems.jcsmp.transaction.RollbackException;
+import com.solacesystems.jcsmp.transaction.TransactionResultUnknownException;
 import org.testng.annotations.Test;
 
 import java.util.Map;
@@ -33,6 +35,7 @@ import java.util.Map;
 import static io.ballerina.lib.solace.observability.SolaceEventConstants.NONE;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 /**
@@ -205,6 +208,48 @@ public class SolaceEventObserverTest {
         ended.settle(SolaceEventConstants.OUTCOME_ACCEPTED, NONE);
         assertEquals(observer.inflight(), 0);
         assertEquals(transaction.end().operations(), 0);
+    }
+
+    @Test
+    public void testCommitWithUnknownResultSettlesNothing() throws Exception {
+        SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.TRANSACTED);
+        SolaceTransactionTrace transaction = new SolaceTransactionTrace();
+        XMLMessage message = message();
+        observer.received(message);
+        transaction.received(observer, message, null);
+
+        SolaceTransactionTrace.Ended ended = transaction.end();
+        assertThrows(TransactionResultUnknownException.class, () -> SolaceTransactionTrace.capturing(ended, () -> {
+            throw new TransactionResultUnknownException("connection lost during commit");
+        }).run());
+        assertTrue(ended.resultUnknown());
+        SolaceTransactionTrace.finish(ended, null, true, true);
+        // The message leaves the in-flight count, with no outcome counted for it
+        assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testCommitRolledBackIsAKnownResult() throws Exception {
+        SolaceTransactionTrace.Ended ended = new SolaceTransactionTrace().end();
+        assertThrows(RollbackException.class, () -> SolaceTransactionTrace.capturing(ended, () -> {
+            throw new RollbackException("rolled back by the broker");
+        }).run());
+        assertFalse(ended.resultUnknown());
+        SolaceTransactionTrace.Ended succeeded = new SolaceTransactionTrace().end();
+        SolaceTransactionTrace.capturing(succeeded, () -> { }).run();
+        assertFalse(succeeded.resultUnknown());
+    }
+
+    @Test
+    public void testSettlementAfterCloseKeepsTheReleasedOutcome() {
+        SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.EXPLICIT);
+        XMLMessage inFlight = message();
+        observer.received(inFlight);
+        // A stop releases the message while its handler is still running; the handler's late ack adds nothing
+        observer.closed();
+        observer.autoSettled(inFlight, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(), null);
+        observer.settled(inFlight, SolaceEventConstants.OUTCOME_ACCEPTED, null);
+        assertEquals(observer.inflight(), 0);
     }
 
     @Test
