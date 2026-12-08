@@ -284,7 +284,10 @@ type CommonConsumerConfiguration record {|
     int transportWindowSize = 255;
     # Acknowledgement threshold as percentage of window size (1-75).
     int ackThreshold = 60;
-    # Acknowledgement timer in seconds (0.02 - 1.5). Disabled by default
+    # Acknowledgement timer in seconds (0.02 - 1.5). Acknowledgements are sent to the broker in batches, when this
+    # timer expires or when `ackThreshold` is reached, whichever comes first. When unset, the Solace API default of
+    # 1 second applies. Messages that the application has acknowledged are redelivered if the connection or process
+    # ends before their acknowledgements are sent
     decimal ackTimer?;
     # Number of reconnection attempts after flow goes down (-1 = infinite)
     int reconnectTries = -1;
@@ -402,6 +405,13 @@ public type Message record {|
     map<Property> properties?;
     # Application-specific user data attachment (max 36 bytes). An empty array is sent as if the field were absent
     byte[] userData?;
+    # Whether the message may be moved to a dead message queue when it is rejected, expires or reaches the queue's
+    # maximum redelivery count. A message sent without this field is not DMQ-eligible. Whether the broker honours the
+    # flag depends on its version and its
+    # [DMQ settings](https://docs.solace.com/Messaging/Guaranteed-Msg/Setting-Dead-Msg-Queues.htm); where it does, a
+    # guaranteed message that is not DMQ-eligible is discarded instead of moved to the dead message queue. Set on
+    # receive from the received message; the broker clears it when it moves a message to a dead message queue
+    boolean dmqEligible?;
     # Receive timestamp in UTC milliseconds from epoch (set by broker)
     int receiveTimestamp?;
     # Whether message was previously delivered
@@ -467,6 +477,8 @@ type InternalMessage record {|
     map<Property> properties?;
     # Application-specific user data attachment.
     byte[] userData?;
+    # Whether the message may be moved to a dead message queue.
+    boolean dmqEligible?;
     # Receive timestamp in UTC milliseconds from epoch (set by broker).
     int receiveTimestamp?;
     # Destination this message was published to (Only set on receive).

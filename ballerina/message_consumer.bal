@@ -129,8 +129,9 @@ public isolated client class MessageConsumer {
     #
     # + message - The message to negatively acknowledge
     # + requeue - If true (default), the message is made available for redelivery. (FAILED outcome)
-    # If false, the message moves to the DMQ immediately, if configured.
-    # If not configured, the message is simply discarded. (REJECTED outcome)
+    # If false, the message is rejected (REJECTED outcome): it moves to the queue's dead message queue if the broker's
+    # [DMQ settings](https://docs.solace.com/Messaging/Guaranteed-Msg/Setting-Dead-Msg-Queues.htm) route it there,
+    # and is discarded otherwise.
     # + return - Error if NACK fails
     isolated remote function nack(Message message, boolean requeue = true) returns Error? = @java:Method {
         'class: "io.ballerina.lib.solace.consumer.ConsumerActions"

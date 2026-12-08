@@ -69,8 +69,8 @@ public sealed interface ConsumerSubscriptionConfig permits QueueConsumerConfig, 
     /**
      * Validates the flow-control bounds shared by queue and topic subscriptions: {@code transportWindowSize}
      * (1-255), {@code ackThreshold} (1-75), and {@code ackTimer} (20-1500ms / 0.02-1.5s). {@code ackTimerInMsecs}
-     * is {@code null} when the Ballerina-side {@code ackTimer} is left unset (disabled by default), so it is
-     * not bounds-checked in that case.
+     * is {@code null} when the Ballerina-side {@code ackTimer} is left unset, in which case the JCSMP default of
+     * 1000 ms applies and it is not bounds-checked.
      * <p>
      * Used by both the pull-based {@code MessageConsumer} and the push-based {@code Listener} paths, since both
      * construct these records from a {@code CommonConsumerConfig}/{@code CommonServiceConfig}-shaped map via

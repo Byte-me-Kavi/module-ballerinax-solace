@@ -8,7 +8,7 @@ The `ballerinax/solace` connector provides practical examples illustrating usage
 
 3. [Transactional Inventory Sync](transactional-inventory-sync/Transactional%20Inventory%20Sync.md) - Apply inventory deltas from a queue within a transacted session, rolling back and safely discarding a bad update instead of corrupting inventory state. Shows transacted consumption with `commit`/`rollback`.
 
-4. [Payment Processing](payment-processing/Payment%20Processing.md) - Reject an invalid payment outright while retrying one that hits a simulated transient failure. Shows negative acknowledgement (`nack`) and the difference between rejecting a message to the dead message queue and requeuing it for redelivery.
+4. [Payment Processing](payment-processing/Payment%20Processing.md) - Reject an invalid payment outright while retrying one that hits a simulated transient failure. Shows negative acknowledgement (`nack`) and the difference between rejecting a message, which the broker can route to a dead message queue, and requeuing it for redelivery.
 
 ## Prerequisites
 
@@ -33,13 +33,22 @@ Unlike `solace.jms`, this connector has no dynamic-durable-queue creation, so th
 
 ```bash
 for queue in orders stock-updates payments; do
-  curl -X POST -u admin:admin -H 'Content-Type: application/json' \
+  curl --fail -X POST -u admin:admin -H 'Content-Type: application/json' \
     http://localhost:8080/SEMP/v2/config/msgVpns/default/queues \
     -d "{\"queueName\":\"$queue\",\"accessType\":\"exclusive\",\"permission\":\"delete\",\"ingressEnabled\":true,\"egressEnabled\":true}"
 done
 ```
 
-(With Solace Cloud, create these three queues from the broker console instead, and point each example at your broker via its own `Config.toml` - see the individual example docs.)
+The [Payment Processing](payment-processing/Payment%20Processing.md) example also needs a dead message queue; see its doc for how to configure it.
+
+With Solace Cloud, create these three queues from the broker console instead, and point each project at your broker with a `Config.toml` in its directory:
+
+```toml
+brokerUrl = "tcps://<host>:55443"
+messageVpn = "<message VPN>"
+username = "<username>"
+password = "<password>"
+```
 
 ## Running an Example
 

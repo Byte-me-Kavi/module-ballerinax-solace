@@ -145,7 +145,8 @@ isolated function toInternalMessage(Message message) returns InternalMessage => 
     redelivered: message.redelivered,
     deliveryCount: message.deliveryCount,
     properties: prepareProperties(message),
-    userData: message.userData
+    userData: message.userData,
+    dmqEligible: message.dmqEligible
 };
 
 // Narrows an arbitrary `anydata` payload down to the concrete wire shapes native code understands.

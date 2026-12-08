@@ -40,7 +40,8 @@ import java.math.BigDecimal;
  * @param transportWindowSize           JCSMP transport window size for flow control (1-255, default 255) - DURABLE
  *                                      only
  * @param ackThreshold                  ACK threshold as percentage of window size (1-75, default 60) - DURABLE only
- * @param ackTimerInMsecs               ACK timer in milliseconds (20-1500). Disabled (null) by default - DURABLE only
+ * @param ackTimerInMsecs               ACK timer in milliseconds (20-1500); null when unset, so the JCSMP default
+ *                                      of 1000 ms applies - DURABLE only
  * @param reconnectTries                number of reconnection attempts after flow goes down (-1 = infinite) - DURABLE
  *                                      only
  * @param reconnectRetryIntervalInMsecs wait time between reconnection attempts in ms (min 50, default 3000) - DURABLE

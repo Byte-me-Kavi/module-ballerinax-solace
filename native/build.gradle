@@ -31,12 +31,13 @@ dependencies {
     implementation group: 'org.ballerinalang', name: 'ballerina-runtime', version: "${ballerinaLangVersion}"
     compileOnly group: 'io.opentelemetry', name: 'opentelemetry-context', version: "${openTelemetryVersion}"
     compileOnly group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
-    testImplementation group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
     implementation group: 'org.ballerinalang', name: 'ballerina-lang', version: "${ballerinaLangVersion}"
     implementation group: 'org.ballerinalang', name: 'value', version: "${ballerinaLangVersion}"
     implementation group: 'com.solacesystems', name: 'sol-jcsmp', version: "${solaceJcsmpVersion}"
     implementation group: 'org.json', name: 'json', version: "${jsonVersion}"
     testImplementation group: 'org.testng', name: 'testng', version: "${testngVersion}"
+    testImplementation group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
+    testImplementation group: 'io.opentelemetry', name: 'opentelemetry-context', version: "${openTelemetryVersion}"
 }
 
 test {
