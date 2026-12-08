@@ -26,6 +26,7 @@ import io.ballerina.runtime.observability.metrics.StatisticConfig;
 
 import java.net.InetAddress;
 import java.time.Duration;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -48,8 +49,18 @@ final class SolaceEventMetricsUtil {
 
     private static volatile String instanceUrl;
     private static volatile boolean instanceUrlResolved;
+    // The runtime reads metricsEnabled once from the configuration; tests replace this check to read real counters
+    private static volatile BooleanSupplier metricsEnabledCheck = ObserveUtils::isMetricsEnabled;
 
     private SolaceEventMetricsUtil() {
+    }
+
+    private static boolean metricsEnabled() {
+        return metricsEnabledCheck.getAsBoolean();
+    }
+
+    static void setMetricsEnabledCheck(BooleanSupplier check) {
+        metricsEnabledCheck = check;
     }
 
     static String getInstanceUrl() {
@@ -67,7 +78,7 @@ final class SolaceEventMetricsUtil {
     // event_total carries every key at every stage, with none where a key does not apply
     static void reportEventStage(SolaceEventObserverContext observerContext, String stage, String outcome,
                                  String reason, String handlerName, long count) {
-        if (!ObserveUtils.isMetricsEnabled() || count <= 0) {
+        if (!metricsEnabled() || count <= 0) {
             return;
         }
         try {
@@ -85,7 +96,7 @@ final class SolaceEventMetricsUtil {
     }
 
     static void reportBytesTransferred(SolaceEventObserverContext observerContext, String direction, long bytes) {
-        if (!ObserveUtils.isMetricsEnabled() || bytes <= 0) {
+        if (!metricsEnabled() || bytes <= 0) {
             return;
         }
         try {
@@ -101,7 +112,7 @@ final class SolaceEventMetricsUtil {
 
     static void reportDatabindingDuration(SolaceEventObserverContext observerContext, String handlerName,
                                           String errorType, double durationSecs) {
-        if (!ObserveUtils.isMetricsEnabled()) {
+        if (!metricsEnabled()) {
             return;
         }
         try {
@@ -118,7 +129,7 @@ final class SolaceEventMetricsUtil {
 
     static void reportInternalOperationDuration(SolaceEventObserverContext observerContext, String operationType,
                                                 String errorType, double durationSecs) {
-        if (!ObserveUtils.isMetricsEnabled()) {
+        if (!metricsEnabled()) {
             return;
         }
         try {
@@ -134,7 +145,7 @@ final class SolaceEventMetricsUtil {
     }
 
     static void reportLinksActive(SolaceEventObserverContext observerContext, int delta) {
-        if (!ObserveUtils.isMetricsEnabled()) {
+        if (!metricsEnabled()) {
             return;
         }
         try {
@@ -155,7 +166,7 @@ final class SolaceEventMetricsUtil {
     }
 
     static void reportInProgress(SolaceEventObserverContext observerContext, String inprogressKind, long delta) {
-        if (!ObserveUtils.isMetricsEnabled()) {
+        if (!metricsEnabled()) {
             return;
         }
         try {

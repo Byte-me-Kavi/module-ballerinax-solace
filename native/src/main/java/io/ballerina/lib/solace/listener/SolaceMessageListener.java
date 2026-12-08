@@ -398,8 +398,6 @@ final class SolaceMessageListener implements XMLMessageListener {
         stopping = true;
         dispatcher.shutdown();
         if (!graceful) {
-            // Messages not settled by now go back to the broker
-            eventObserver().closed();
             return;
         }
         try {
@@ -410,8 +408,15 @@ final class SolaceMessageListener implements XMLMessageListener {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for onMessage to complete", e);
-        } finally {
-            eventObserver().closed();
         }
+    }
+
+    /**
+     * Records that the service's receiver is closed. A settlement already in progress reports its own outcome; any
+     * other unsettled message goes back to the broker, as an ack made from now on cannot reach it. Called after the
+     * receiver closes, so an ack that succeeds between the stop and the close is not reported as released.
+     */
+    void receiverClosed() {
+        eventObserver().closed();
     }
 }

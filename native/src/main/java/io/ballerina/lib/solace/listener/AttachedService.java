@@ -133,7 +133,11 @@ final class AttachedService {
             if (messageListener != null) {
                 messageListener.shutdown(false);
             }
-            releaseReceiver();
+            try {
+                releaseReceiver();
+            } finally {
+                receiverClosed();
+            }
             return;
         }
         try {
@@ -144,8 +148,20 @@ final class AttachedService {
             try {
                 releaseReceiver();
             } finally {
-                thisClose.complete(null);
+                try {
+                    receiverClosed();
+                } finally {
+                    thisClose.complete(null);
+                }
             }
+        }
+    }
+
+    // Recorded once the receiver is closed: from then on an ack cannot reach the broker, so a message not settled
+    // by now goes back to it
+    private void receiverClosed() {
+        if (messageListener != null) {
+            messageListener.receiverClosed();
         }
     }
 

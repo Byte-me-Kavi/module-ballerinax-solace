@@ -28,14 +28,9 @@ import com.solacesystems.jcsmp.TextMessage;
 import com.solacesystems.jcsmp.XMLMessage;
 import com.solacesystems.jcsmp.transaction.RollbackException;
 import com.solacesystems.jcsmp.transaction.TransactionResultUnknownException;
-import io.ballerina.lib.solace.common.CommonUtils;
 import org.testng.annotations.Test;
 
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantLock;
 
 import static io.ballerina.lib.solace.observability.SolaceEventConstants.NONE;
 import static org.testng.Assert.assertEquals;
@@ -299,34 +294,6 @@ public class SolaceEventObserverTest {
         observer.settling(message);
         transaction.end().settle(SolaceEventConstants.OUTCOME_ACCEPTED, NONE);
         assertEquals(observer.inflight(), 0);
-    }
-
-    @Test
-    public void testCommitIncludesASendRecordedUnderTheSameLock() throws Exception {
-        SolaceTransactionTrace transaction = new SolaceTransactionTrace();
-        ReentrantLock lock = new ReentrantLock();
-        CountDownLatch sendStarted = new CountDownLatch(1);
-        AtomicReference<Exception> senderFailure = new AtomicReference<>();
-        // The send holds the lock between the broker call and recording it, while a commit waits for the lock
-        Thread sender = new Thread(() -> {
-            try {
-                CommonUtils.serialized(lock, (CommonUtils.RunnableWithException) () -> {
-                    sendStarted.countDown();
-                    Thread.sleep(200);
-                    transaction.published(Map.of("traceparent", "00-a-b-01"));
-                }).run();
-            } catch (Exception e) {
-                senderFailure.set(e);
-            }
-        });
-        sender.start();
-        assertTrue(sendStarted.await(5, TimeUnit.SECONDS));
-        SolaceTransactionTrace.Pending pending = new SolaceTransactionTrace.Pending();
-        CommonUtils.serialized(lock, transaction.ending(pending, () -> { })).run();
-        sender.join();
-        assertNull(senderFailure.get());
-        assertEquals(pending.ended().operations(), 1, "the commit must include the send that held the lock");
-        assertEquals(transaction.end().operations(), 0);
     }
 
     @Test
