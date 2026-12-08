@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add the `event_*` metrics of the Observability Standard for Event Integrations (`event_total`, `event_bytes_transferred_total`, `event_databinding_duration_seconds`, `event_internal_operation_duration_seconds`, `event_inprogress` and `event_links_active`), emitted alongside the existing `solace_*` metrics, which are unchanged
+- Add the standard span tags to the spans of `MessageProducer`, `MessageConsumer`, `Caller` and listener handler calls, keeping the existing tags; link `receive`, `ack`, `nack`, `commit` and `rollback` spans to the messages they concern; and trace the settlements a listener makes on its own in `AUTO_ACK` mode, and the rejection of a message that cannot be bound to the requested type, as `Listener:ack`, `Listener:nack` and `MessageConsumer:nack` spans
+
 ### Fixed
+
+- Fix every listener handler span after the first one of a service starting a new trace without the connector's tags, instead of continuing the trace of the message's publisher
+
+- Fix a `MessageProducer` or `MessageConsumer` call made with tracing enabled but outside any observed context leaving an observer context without a span on the strand, which broke the span of the next observed call on that strand
 
 - [Fix a `solace:Listener` service in `AUTO_ACK` mode losing every guaranteed message whose `onMessage` returns an error or panics, because the message was acknowledged before `onMessage` ran; the message is now acknowledged after `onMessage` returns successfully, settled as failed and redelivered (up to the queue's maximum redelivery count) when `onMessage` returns an error or panics, and rejected when it cannot be converted or bound to the `onMessage` parameter type](https://github.com/ballerina-platform/ballerina-library/issues/9834)
 - [Fix a message sent with an empty `userData` array never being accepted by the broker, which made `sendAwaitAcknowledgement` time out and blocked later guaranteed sends on the same producer; an empty `userData` is now sent as if the field were absent](https://github.com/ballerina-platform/ballerina-library/issues/9865)
@@ -22,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
+- Build against Ballerina 2201.14.2, which span links need; the package now requires distribution 2201.14.2 or later
 - [Make `caller->ack()` and `caller->nack()` log a warning and do nothing in an `AUTO_ACK` service, since the listener settles the message itself after `onMessage` returns](https://github.com/ballerina-platform/ballerina-library/issues/9834)
 - [Log a warning when `secureSocket.keyStore` is set, and document that the key store is not used and the `auth` configuration authenticates, since client certificate authentication is not supported yet](https://github.com/ballerina-platform/ballerina-library/issues/9862)
 - [Reject a `trustedCommonNames` entry that is empty, contains a comma, or has leading or trailing whitespace, since such a name can never match a certificate's common name](https://github.com/ballerina-platform/ballerina-library/issues/9861)

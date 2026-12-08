@@ -30,9 +30,13 @@ import io.ballerina.lib.solace.common.CommonUtils;
 import io.ballerina.lib.solace.common.DestinationConverter;
 import io.ballerina.lib.solace.config.ConfigurationUtils;
 import io.ballerina.lib.solace.config.ProducerConfiguration;
+import io.ballerina.lib.solace.observability.SolaceEventObserver;
+import io.ballerina.lib.solace.observability.SolaceEventTracingUtil;
+import io.ballerina.lib.solace.observability.SolaceLinkEventHandler;
 import io.ballerina.lib.solace.observability.SolaceMetricsUtil;
 import io.ballerina.lib.solace.observability.SolaceSessionEventHandler;
 import io.ballerina.lib.solace.observability.SolaceTracingUtil;
+import io.ballerina.lib.solace.observability.SolaceTransactionTrace;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BArray;
@@ -41,10 +45,12 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -99,6 +105,7 @@ public class ProducerActions {
         JCSMPSession session = null;
         TransactedSession txSession = null;
         String messageVpn = UNKNOWN;
+        SolaceEventObserver eventObserver = SolaceEventObserver.forClient(url.getValue());
         try {
             // Create configuration objects from Ballerina map
             ProducerConfiguration producerConfig = new ProducerConfiguration(config);
@@ -116,7 +123,8 @@ public class ProducerActions {
             // Create and connect base JCSMP session.
             SolaceSessionEventHandler eventHandler =
                     new SolaceSessionEventHandler(CONTEXT_PRODUCER, url.getValue(), messageVpn);
-            session = JCSMPFactory.onlyInstance().createSession(jcsmpProps, null, eventHandler);
+            session = JCSMPFactory.onlyInstance().createSession(jcsmpProps, null,
+                    new SolaceLinkEventHandler(eventHandler, eventObserver));
             session.connect();
             eventHandler.markConnected();
 
@@ -169,6 +177,11 @@ public class ProducerActions {
         // Observability only, deliberately outside the block above: the producer is fully created by this point, so a
         // failure here must not run the cleanup and report an init failure for an init that succeeded.
         SolaceMetricsUtil.reportNewProducer(producer);
+        eventObserver.attach(producer);
+        eventObserver.linkState(true);
+        if (Boolean.TRUE.equals(producer.getNativeData(NATIVE_TRANSACTED))) {
+            SolaceTransactionTrace.attach(producer);
+        }
         return null;
     }
 
@@ -218,6 +231,9 @@ public class ProducerActions {
         String destinationName = getDestinationName(destinationMap);
         String destinationKind = getDestinationKind(destinationMap);
         SolaceTracingUtil.traceResourceInvocation(env, producer, destinationName);
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
+        ObserverContext callContext =
+                SolaceEventTracingUtil.startCall(env, eventObserver, destinationName, destinationKind);
         PublishAcknowledgementTracker tracker = null;
         Long correlationKey = null;
         PublishAcknowledgementTracker.AwaitedPublish awaitedPublish = null;
@@ -266,13 +282,14 @@ public class ProducerActions {
             long startNanos = System.nanoTime();
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    () -> xmlProducer.send(finalMessage, finalDestination)));
+                    eventObserver.reachingBroker(() -> xmlProducer.send(finalMessage, finalDestination))));
 
             if (result instanceof BError bError) {
                 if (tracker != null && finalCorrelationKey != null) {
                     tracker.cancel(finalCorrelationKey);
                 }
                 SolaceMetricsUtil.reportProducerError(producer, destinationName, destinationKind, ERROR_TYPE_PUBLISH);
+                eventObserver.published(destinationName, destinationKind, false, 0);
                 return CommonUtils.createError(bError.getMessage());
             }
             sent = true;
@@ -291,6 +308,7 @@ public class ProducerActions {
                     }
                     SolaceMetricsUtil.reportProducerError(producer, destinationName, destinationKind,
                             ERROR_TYPE_PUBLISH);
+                    eventObserver.published(destinationName, destinationKind, false, 0);
                     return acknowledgementError;
                 }
             }
@@ -299,6 +317,13 @@ public class ProducerActions {
             int size = getPayloadSize(message);
             SolaceMetricsUtil.reportPublish(producer, destinationName, destinationKind, getDeliveryMode(message), size,
                     elapsedNanos);
+            eventObserver.published(destinationName, destinationKind, true,
+                    SolaceEventObserver.payloadSize(jcsmpMessage));
+            Map<String, String> sendContext = SolaceEventTracingUtil.tracePublish(callContext, jcsmpMessage);
+            SolaceTransactionTrace transaction = SolaceTransactionTrace.of(producer);
+            if (transaction != null) {
+                transaction.published(sendContext);
+            }
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             // A key whose message was never sent would hold close() for its drain timeout. A sent message keeps its
@@ -318,6 +343,7 @@ public class ProducerActions {
                 tracker.cancel(correlationKey);
             }
             SolaceMetricsUtil.reportProducerError(producer, destinationName, destinationKind, ERROR_TYPE_PUBLISH);
+            eventObserver.published(destinationName, destinationKind, false, 0);
             return CommonUtils.createError("Failed to send message", e);
         }
     }
@@ -359,6 +385,7 @@ public class ProducerActions {
     private static BError reportPublishFailure(BObject producer, String destinationName, String destinationKind,
                                          String errorMessage) {
         SolaceMetricsUtil.reportProducerError(producer, destinationName, destinationKind, ERROR_TYPE_PUBLISH);
+        SolaceEventObserver.of(producer).published(destinationName, destinationKind, false, 0);
         return CommonUtils.createError(errorMessage);
     }
 
@@ -383,6 +410,8 @@ public class ProducerActions {
      * @return null on success, BError on failure
      */
     public static BError commit(Environment env, BObject producer) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -404,7 +433,10 @@ public class ProducerActions {
 
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::commit));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(producer);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::commit)));
+            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_COMMIT);
@@ -428,6 +460,8 @@ public class ProducerActions {
      * @return null on success, BError on failure
      */
     public static BError rollback(Environment env, BObject producer) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -449,7 +483,10 @@ public class ProducerActions {
 
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::rollback));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(producer);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::rollback)));
+            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_ROLLBACK);
@@ -542,6 +579,7 @@ public class ProducerActions {
         }
 
         SolaceSessionEventHandler.markDisconnected(producer);
+        SolaceEventObserver.of(producer).closed();
 
         if (firstError != null) {
             SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_CLOSE);

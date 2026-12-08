@@ -22,12 +22,17 @@ import com.solacesystems.jcsmp.XMLMessage;
 import com.solacesystems.jcsmp.transaction.TransactedSession;
 import io.ballerina.lib.solace.common.CommonUtils;
 import io.ballerina.lib.solace.consumer.MessageConverter;
+import io.ballerina.lib.solace.observability.SolaceEventConstants;
+import io.ballerina.lib.solace.observability.SolaceEventObserver;
+import io.ballerina.lib.solace.observability.SolaceEventTracingUtil;
 import io.ballerina.lib.solace.observability.SolaceMetricsUtil;
+import io.ballerina.lib.solace.observability.SolaceTransactionTrace;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
 
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Logger;
@@ -77,6 +82,8 @@ public class CallerActions {
      * @return null on success, BError on failure
      */
     public static BError ack(Environment env, BObject caller, BMap<BString, Object> message) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(caller);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         if (isTransacted(caller)) {
             LOGGER.warning(String.format(TRANSACTED_SETTLE_WARNING, "ack()"));
             return null;
@@ -91,12 +98,16 @@ public class CallerActions {
                 return reportConsumerFailure(caller, ERROR_TYPE_ACKNOWLEDGE,
                         "Cannot acknowledge: native message not found");
             }
-            Object result = CommonUtils.executeBlocking(env, nativeMessage::ackMessage);
+            SolaceEventTracingUtil.traceSettlement(callContext, SolaceEventConstants.OUTCOME_ACCEPTED, nativeMessage,
+                    message);
+            Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(nativeMessage::ackMessage));
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ACKNOWLEDGE);
+                eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, bError);
                 return bError;
             }
             SolaceMetricsUtil.reportAck(caller);
+            eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             throw e.panic();
@@ -116,6 +127,9 @@ public class CallerActions {
      * @return null on success, BError on failure
      */
     public static BError nack(Environment env, BObject caller, BMap<BString, Object> message, boolean requeue) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(caller);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
+        String eventOutcome = requeue ? SolaceEventConstants.OUTCOME_RELEASED : SolaceEventConstants.OUTCOME_REJECTED;
         if (isTransacted(caller)) {
             return reportConsumerFailure(caller, ERROR_TYPE_NACK, TRANSACTED_NACK_ERROR);
         }
@@ -128,16 +142,18 @@ public class CallerActions {
             if (nativeMessage == null) {
                 return reportConsumerFailure(caller, ERROR_TYPE_NACK, "Cannot NACK: native message not found");
             }
-            Object result = CommonUtils.executeBlocking(env, () -> {
+            SolaceEventTracingUtil.traceSettlement(callContext, eventOutcome, nativeMessage, message);
+            Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(() -> {
                 XMLMessage.Outcome outcome = requeue ? XMLMessage.Outcome.FAILED : XMLMessage.Outcome.REJECTED;
                 nativeMessage.settle(outcome);
-                return null;
-            });
+            }));
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_NACK);
+                eventObserver.settled(nativeMessage, eventOutcome, bError);
                 return bError;
             }
             SolaceMetricsUtil.reportNack(caller, requeue);
+            eventObserver.settled(nativeMessage, eventOutcome, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             throw e.panic();
@@ -155,6 +171,8 @@ public class CallerActions {
      * @return null on success, BError on failure
      */
     public static BError commit(Environment env, BObject caller) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(caller);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         TransactedSession txSession = (TransactedSession) caller.getNativeData(NATIVE_TX_SESSION);
         if (txSession == null) {
             return reportConsumerFailure(caller, ERROR_TYPE_COMMIT,
@@ -163,7 +181,10 @@ public class CallerActions {
         }
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::commit));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(caller);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::commit)));
+            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_COMMIT);
                 return bError;
@@ -185,6 +206,8 @@ public class CallerActions {
      * @return null on success, BError on failure
      */
     public static BError rollback(Environment env, BObject caller) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(caller);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         TransactedSession txSession = (TransactedSession) caller.getNativeData(NATIVE_TX_SESSION);
         if (txSession == null) {
             return reportConsumerFailure(caller, ERROR_TYPE_ROLLBACK,
@@ -193,7 +216,10 @@ public class CallerActions {
         }
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::rollback));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(caller);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::rollback)));
+            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ROLLBACK);
                 return bError;

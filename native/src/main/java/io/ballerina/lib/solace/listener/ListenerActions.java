@@ -39,8 +39,11 @@ import io.ballerina.lib.solace.config.QueueConsumerConfig;
 import io.ballerina.lib.solace.config.TopicConsumerConfig;
 import io.ballerina.lib.solace.consumer.AcknowledgementMode;
 import io.ballerina.lib.solace.consumer.ConsumerUtils;
+import io.ballerina.lib.solace.observability.SolaceEventObserver;
+import io.ballerina.lib.solace.observability.SolaceLinkEventHandler;
 import io.ballerina.lib.solace.observability.SolaceMetricsUtil;
 import io.ballerina.lib.solace.observability.SolaceSessionEventHandler;
+import io.ballerina.lib.solace.observability.SolaceTransactionTrace;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.Runtime;
 import io.ballerina.runtime.api.creators.ValueCreator;
@@ -101,6 +104,7 @@ public class ListenerActions {
         JCSMPSession session = null;
         TransactedSession txSession = null;
         String messageVpn = UNKNOWN;
+        SolaceEventObserver eventObserver = SolaceEventObserver.forListener(url.getValue());
         try {
             ListenerConfiguration listenerConfig = new ListenerConfiguration(config);
             messageVpn = listenerConfig.connectionConfig().messageVpn();
@@ -110,7 +114,8 @@ public class ListenerActions {
                     listenerConfig.calculateMessageExpiration());
             SolaceSessionEventHandler eventHandler =
                     new SolaceSessionEventHandler(CONTEXT_LISTENER, url.getValue(), messageVpn);
-            session = JCSMPFactory.onlyInstance().createSession(props, null, eventHandler);
+            session = JCSMPFactory.onlyInstance().createSession(props, null,
+                    new SolaceLinkEventHandler(eventHandler, eventObserver));
             session.connect();
             eventHandler.markConnected();
 
@@ -134,6 +139,11 @@ public class ListenerActions {
             // Serializes attach()/detach() so the duplicate-attach check, receiver creation, and map update
             // happen atomically.
             listener.addNativeData(NATIVE_ATTACH_LOCK, new Object());
+            eventObserver.attach(listener);
+            eventObserver.linkState(true);
+            if (isTransacted) {
+                SolaceTransactionTrace.attach(listener);
+            }
             return null;
         } catch (Exception e) {
             if (txSession != null) {
@@ -222,6 +232,15 @@ public class ListenerActions {
                 caller.addNativeData(NATIVE_DESTINATION, destinationName);
                 caller.addNativeData(NATIVE_DESTINATION_KIND, destinationKind);
                 caller.addNativeData(NATIVE_AUTO_ACK, autoAck);
+                // The service's event_* observer and the listener's transaction travel with its Caller
+                SolaceEventObserver.Settlement settlement = directTopic ? SolaceEventObserver.Settlement.NONE
+                        : isTransacted ? SolaceEventObserver.Settlement.TRANSACTED
+                        : SolaceEventObserver.Settlement.EXPLICIT;
+                String durableEndpoint = subscriptionConfig instanceof TopicConsumerConfig topicConfig
+                        && topicConfig.isDurable() ? topicConfig.endpointName() : null;
+                SolaceEventObserver.of(listener).forService(destinationName, destinationKind, durableEndpoint,
+                        settlement).shareWith(caller);
+                SolaceTransactionTrace.share(listener, caller);
 
                 boolean nonTransactedFlow = !directTopic && !isTransacted;
                 SolaceMessageListener messageListener = new SolaceMessageListener(runtime, nativeService, caller,
@@ -389,6 +408,7 @@ public class ListenerActions {
             firstError = firstError == null ? e : firstError;
         }
         SolaceSessionEventHandler.markDisconnected(listener);
+        SolaceEventObserver.of(listener).closed();
 
         if (firstError != null) {
             return CommonUtils.createError("Failed to stop listener", firstError);

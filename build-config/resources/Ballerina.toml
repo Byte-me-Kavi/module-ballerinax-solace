@@ -7,7 +7,7 @@ keywords = ["solace", "messaging", "network", "pubsub", "Vendor/Solace", "Area/M
 repository = "https://github.com/ballerina-platform/module-ballerinax-solace"
 icon = "icon.png"
 license = ["Apache-2.0"]
-distribution = "2201.14.0"
+distribution = "2201.14.2"
 include = ["metadata/**"]
 
 [platform.java25]

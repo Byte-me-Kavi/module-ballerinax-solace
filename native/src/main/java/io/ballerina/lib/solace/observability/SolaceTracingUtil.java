@@ -66,9 +66,10 @@ public class SolaceTracingUtil {
             return;
         }
         ObserverContext ctx = ObserveUtils.getObserverContextOfCurrentFrame(env);
+        // An unobserved call has nothing to tag. A context created here would have no span, and left on the strand
+        // it would become the parent of the next observed call, which then fails to start its span.
         if (ctx == null) {
-            ctx = new ObserverContext();
-            ObserveUtils.setObserverContextToCurrentFrame(env, ctx);
+            return;
         }
         ctx.addTag(TAG_KEY_URL, getUrl(object));
         ctx.addTag(TAG_KEY_DESTINATION, destination);
@@ -79,9 +80,9 @@ public class SolaceTracingUtil {
             return;
         }
         ObserverContext ctx = ObserveUtils.getObserverContextOfCurrentFrame(env);
+        // See above: never create a context without a span
         if (ctx == null) {
-            ctx = new ObserverContext();
-            ObserveUtils.setObserverContextToCurrentFrame(env, ctx);
+            return;
         }
         ctx.addTag(TAG_KEY_URL, getUrl(object));
         ctx.addTag(TAG_KEY_DESTINATION, getDestination(object));

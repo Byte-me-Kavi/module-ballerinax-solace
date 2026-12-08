@@ -3,4 +3,4 @@ id = "solace-compiler-plugin"
 class = "io.ballerina.lib.solace.compiler.SolaceCompilerPlugin"
 
 [[dependency]]
-path = "../compiler-plugin/build/libs/solace-compiler-plugin-1.3.0.jar"
+path = "../compiler-plugin/build/libs/solace-compiler-plugin-1.4.0-SNAPSHOT.jar"

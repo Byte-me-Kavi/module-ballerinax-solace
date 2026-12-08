@@ -39,6 +39,13 @@
         <Bug pattern="THROWS_METHOD_THROWS_CLAUSE_BASIC_EXCEPTION"/>
     </Match>
 
+    <!-- The session's link state lives in one event observer, shared on purpose with the session event handler that
+         moves it. -->
+    <Match>
+        <Class name="io.ballerina.lib.solace.observability.SolaceLinkEventHandler"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
     <!-- StrandCancelledException exposes the runtime's cancellation panic and the task's result so callers can rethrow
          the panic unchanged and undo the task's effect. It is never serialized. -->
     <Match>

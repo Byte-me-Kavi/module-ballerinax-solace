@@ -33,9 +33,14 @@ import io.ballerina.lib.solace.config.ConsumerConfiguration;
 import io.ballerina.lib.solace.config.ConsumerSubscriptionConfig;
 import io.ballerina.lib.solace.config.QueueConsumerConfig;
 import io.ballerina.lib.solace.config.TopicConsumerConfig;
+import io.ballerina.lib.solace.observability.SolaceEventConstants;
+import io.ballerina.lib.solace.observability.SolaceEventObserver;
+import io.ballerina.lib.solace.observability.SolaceEventTracingUtil;
+import io.ballerina.lib.solace.observability.SolaceLinkEventHandler;
 import io.ballerina.lib.solace.observability.SolaceMetricsUtil;
 import io.ballerina.lib.solace.observability.SolaceSessionEventHandler;
 import io.ballerina.lib.solace.observability.SolaceTracingUtil;
+import io.ballerina.lib.solace.observability.SolaceTransactionTrace;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BArray;
@@ -45,9 +50,12 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.runtime.observability.tracer.BSpan;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntFunction;
@@ -59,6 +67,7 @@ import static io.ballerina.lib.solace.common.Constants.NATIVE_CLOSING;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_CONSUMER_FLOW_STATE_TRACKER;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_CONSUMER;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_DESTINATION;
+import static io.ballerina.lib.solace.common.Constants.NATIVE_DESTINATION_KIND;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_FLOW;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_SETTLE_UNDELIVERED;
 import static io.ballerina.lib.solace.common.Constants.NATIVE_SESSION;
@@ -111,6 +120,8 @@ public class ConsumerActions {
         JCSMPSession session = null;
         TransactedSession txSession = null;
         String messageVpn = UNKNOWN;
+        SolaceEventObserver sessionObserver = SolaceEventObserver.forClient(url.getValue());
+        String durableEndpoint = null;
         try {
             // Parse configuration
             ConsumerConfiguration consumerConfig = new ConsumerConfiguration(config);
@@ -127,7 +138,8 @@ public class ConsumerActions {
             // Create and connect base JCSMP session.
             SolaceSessionEventHandler eventHandler =
                     new SolaceSessionEventHandler(CONTEXT_CONSUMER, url.getValue(), messageVpn);
-            session = JCSMPFactory.onlyInstance().createSession(jcsmpProps, null, eventHandler);
+            session = JCSMPFactory.onlyInstance().createSession(jcsmpProps, null,
+                    new SolaceLinkEventHandler(eventHandler, sessionObserver));
             session.connect();
             eventHandler.markConnected();
 
@@ -169,6 +181,7 @@ public class ConsumerActions {
             } else if (subscriptionConfig instanceof TopicConsumerConfig topicConfig) {
                 topicConfig.validate();
                 if (topicConfig.isDurable()) {
+                    durableEndpoint = topicConfig.endpointName();
                     FlowReceiverFactory factory = isTransacted
                             ? (props, handler) -> finalTxSession.createFlow(null, props, null, handler)
                             : (props, handler) -> finalSession.createFlow(null, props, null, handler);
@@ -187,7 +200,33 @@ public class ConsumerActions {
             return CommonUtils.createError("Failed to initialize consumer", e);
         }
         SolaceMetricsUtil.reportNewConsumer(consumer);
+        attachEventObserver(consumer, sessionObserver, durableEndpoint);
         return null;
+    }
+
+    /**
+     * Attaches the {@code event_*} observer once the destination is resolved, for a temporary queue by the broker.
+     * The settlement follows the consumer's mode: none for a direct topic, the commit or rollback in a transacted
+     * session, the application's ack or nack in CLIENT_ACK mode, and delivery itself in AUTO_ACK mode.
+     */
+    private static void attachEventObserver(BObject consumer, SolaceEventObserver sessionObserver,
+                                            String durableEndpoint) {
+        SolaceEventObserver.Settlement settlement;
+        if (SUBSCRIPTION_TYPE_DIRECT_TOPIC.equals(consumer.getNativeData(NATIVE_SUBSCRIPTION_TYPE))) {
+            settlement = SolaceEventObserver.Settlement.NONE;
+        } else if (Boolean.TRUE.equals(consumer.getNativeData(NATIVE_TRANSACTED))) {
+            settlement = SolaceEventObserver.Settlement.TRANSACTED;
+            SolaceTransactionTrace.attach(consumer);
+        } else if (Boolean.TRUE.equals(consumer.getNativeData(NATIVE_SETTLE_UNDELIVERED))) {
+            settlement = SolaceEventObserver.Settlement.EXPLICIT;
+        } else {
+            settlement = SolaceEventObserver.Settlement.ON_DELIVERY;
+        }
+        SolaceEventObserver eventObserver = sessionObserver.withDestination(
+                (String) consumer.getNativeData(NATIVE_DESTINATION),
+                (String) consumer.getNativeData(NATIVE_DESTINATION_KIND), durableEndpoint, settlement);
+        eventObserver.attach(consumer);
+        eventObserver.linkState(true);
     }
 
     /**
@@ -215,6 +254,7 @@ public class ConsumerActions {
      */
     public static Object receive(Environment env, BObject consumer, Object timeout, BTypedesc bTypedesc) {
         SolaceTracingUtil.traceResourceInvocation(env, consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, SolaceEventObserver.of(consumer));
         Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
         if (closed != null && closed) {
             return reportConsumerFailure(consumer, ERROR_TYPE_RECEIVE, "Consumer is closed");
@@ -236,9 +276,9 @@ public class ConsumerActions {
         try {
             Object result = CommonUtils.executeBlocking(env, () -> txLock == null
                     ? receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, timeoutMs, false, true,
-                            bTypedesc)
+                            bTypedesc, callContext)
                     : receiveInTransaction(txLock, timeoutMs, sliceMs -> receiveOne(consumer, subscriptionType,
-                            flowReceiver, xmlConsumer, sliceMs, false, false, bTypedesc), consumer));
+                            flowReceiver, xmlConsumer, sliceMs, false, false, bTypedesc, callContext), consumer));
 
             if (result == CONSUMER_CLOSED) {
                 return consumerClosedError();
@@ -248,6 +288,7 @@ public class ConsumerActions {
                     return consumerClosedError();
                 }
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_RECEIVE);
+                SolaceEventObserver.of(consumer).failed(failure.cause());
                 if (SUBSCRIPTION_TYPE_DIRECT_TOPIC.equals(subscriptionType)) {
                     return CommonUtils.createError("Failed to receive message", failure.cause());
                 }
@@ -261,6 +302,7 @@ public class ConsumerActions {
                 return bError;
             }
             reportReceiveOutcome(consumer, result);
+            reportEventReceived(consumer, callContext, result);
             return result;
         } catch (CommonUtils.StrandCancelledException e) {
             handleCancelledReceive(consumer, e.taskResult(), txLock != null);
@@ -277,7 +319,7 @@ public class ConsumerActions {
      */
     private static Object receiveOne(BObject consumer, String subscriptionType, FlowReceiver flowReceiver,
                                      XMLMessageConsumer xmlConsumer, int waitMs, boolean noWait,
-                                     boolean checkFlowState, BTypedesc bTypedesc) {
+                                     boolean checkFlowState, BTypedesc bTypedesc, ObserverContext callContext) {
         BytesXMLMessage message = null;
         try {
             if (SUBSCRIPTION_TYPE_QUEUE.equals(subscriptionType) ||
@@ -306,12 +348,12 @@ public class ConsumerActions {
             return MessageConverter.toBallerinaMessage(message, bTypedesc);
         } catch (BallerinaSolaceDatabindingException e) {
             return settleUndelivered(consumer, message, XMLMessage.Outcome.REJECTED,
-                    CommonUtils.createError(e.getMessage()));
+                    CommonUtils.createError(e.getMessage()), callContext);
         } catch (Throwable t) {
             // Converting the same message fails the same way, so only a JVM Error is requeued.
             return settleUndelivered(consumer, message,
                     t instanceof Exception ? XMLMessage.Outcome.REJECTED : XMLMessage.Outcome.FAILED,
-                    CommonUtils.createError("Failed to receive message", t));
+                    CommonUtils.createError("Failed to receive message", t), callContext);
         }
     }
 
@@ -365,6 +407,12 @@ public class ConsumerActions {
         if (message == null) {
             return;
         }
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        eventObserver.received(message);
+        SolaceTransactionTrace transaction = SolaceTransactionTrace.of(consumer);
+        if (transaction != null) {
+            transaction.received(eventObserver, message, null);
+        }
         if (!Boolean.TRUE.equals(consumer.getNativeData(NATIVE_SETTLE_UNDELIVERED))) {
             String fate;
             if (transacted) {
@@ -381,8 +429,11 @@ public class ConsumerActions {
         try {
             message.settle(XMLMessage.Outcome.FAILED);
             SolaceMetricsUtil.reportNack(consumer, true);
+            eventObserver.settled(message, SolaceEventConstants.OUTCOME_RELEASED, null);
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_NACK);
+            eventObserver.failed(e);
+            eventObserver.settled(message, SolaceEventConstants.OUTCOME_RELEASED, e);
             LOGGER.warning("Failed to return message " + message.getMessageId()
                     + " taken by a cancelled receive to the queue: " + e.getMessage());
         }
@@ -438,20 +489,40 @@ public class ConsumerActions {
      * same way every time, FAILED when a possibly transient JVM error stopped the conversion.
      */
     private static BError settleUndelivered(BObject consumer, BytesXMLMessage message, XMLMessage.Outcome outcome,
-                                            BError receiveError) {
+                                            BError receiveError, ObserverContext callContext) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        eventObserver.received(message);
         if (!Boolean.TRUE.equals(consumer.getNativeData(NATIVE_SETTLE_UNDELIVERED))) {
+            // Acknowledged on delivery, discarded (direct) or left in the transaction: the connector settles nothing
+            SolaceTransactionTrace transaction = SolaceTransactionTrace.of(consumer);
+            if (transaction != null) {
+                transaction.received(eventObserver, message, null);
+            }
+            eventObserver.undelivered(message, null, null);
             return receiveError;
         }
         SolaceMetricsUtil.reportConsume(consumer, message.getContentLength() + message.getAttachmentContentLength(),
                 message.getRedelivered());
+        boolean rejected = outcome == XMLMessage.Outcome.REJECTED;
+        String eventOutcome = rejected ? SolaceEventConstants.OUTCOME_REJECTED : SolaceEventConstants.OUTCOME_RELEASED;
+        BSpan settleSpan = SolaceEventTracingUtil.startSettleSpan(callContext, eventObserver,
+                SolaceEventConstants.OBJECT_CONSUMER, SolaceEventConstants.ACTION_NACK, eventOutcome,
+                rejected ? SolaceEventConstants.REASON_VALIDATION_FAILED : SolaceEventConstants.NONE, message);
+        boolean settleFailed = false;
         try {
             message.settle(outcome);
             SolaceMetricsUtil.reportNack(consumer, outcome == XMLMessage.Outcome.FAILED);
+            eventObserver.undelivered(message, eventOutcome, null);
             return receiveError;
         } catch (Exception e) {
+            settleFailed = true;
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_NACK);
+            eventObserver.failed(e);
+            eventObserver.undelivered(message, eventOutcome, e);
             return CommonUtils.createErrorWithCause("Failed to settle a message that could not be received: "
                     + e.getMessage(), receiveError);
+        } finally {
+            SolaceEventTracingUtil.finishSpan(settleSpan, settleFailed);
         }
     }
 
@@ -465,6 +536,7 @@ public class ConsumerActions {
      */
     public static Object receiveNoWait(Environment env, BObject consumer, BTypedesc bTypedesc) {
         SolaceTracingUtil.traceResourceInvocation(env, consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, SolaceEventObserver.of(consumer));
         Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
         if (closed != null && closed) {
             return reportConsumerFailure(consumer, ERROR_TYPE_RECEIVE, "Consumer is closed");
@@ -476,14 +548,16 @@ public class ConsumerActions {
         try {
             Object result = CommonUtils.executeBlocking(env, () -> {
                 if (txLock == null) {
-                    return receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, 0, true, false, bTypedesc);
+                    return receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, 0, true, false, bTypedesc,
+                            callContext);
                 }
                 // A receive or commit in progress on the transacted session means no message is available now.
                 if (!txLock.tryLock()) {
                     return null;
                 }
                 try {
-                    return receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, 0, true, false, bTypedesc);
+                    return receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, 0, true, false, bTypedesc,
+                            callContext);
                 } finally {
                     txLock.unlock();
                 }
@@ -497,6 +571,7 @@ public class ConsumerActions {
                     return consumerClosedError();
                 }
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_RECEIVE);
+                SolaceEventObserver.of(consumer).failed(failure.cause());
                 return CommonUtils.createError("Failed to receive message", failure.cause());
             }
             if (result instanceof BError bError) {
@@ -504,6 +579,7 @@ public class ConsumerActions {
                 return bError;
             }
             reportReceiveOutcome(consumer, result);
+            reportEventReceived(consumer, callContext, result);
             return result;
         } catch (CommonUtils.StrandCancelledException e) {
             handleCancelledReceive(consumer, e.taskResult(), txLock != null);
@@ -529,6 +605,27 @@ public class ConsumerActions {
     }
 
     /**
+     * Records a message a receive call returned: the {@code event_*} metrics, the receive span's tags and its link to
+     * the publisher, and its membership of the current transaction. A message received proves the link is up.
+     */
+    @SuppressWarnings("unchecked")
+    private static void reportEventReceived(BObject consumer, ObserverContext callContext, Object result) {
+        if (!(result instanceof BMap<?, ?> received)) {
+            return;
+        }
+        BMap<BString, Object> record = (BMap<BString, Object>) received;
+        XMLMessage message = MessageConverter.extractNativeMessage(record);
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        eventObserver.received(message);
+        eventObserver.linkState(true);
+        Map<String, String> receiveContext = SolaceEventTracingUtil.traceReceive(callContext, message, record);
+        SolaceTransactionTrace transaction = SolaceTransactionTrace.of(consumer);
+        if (transaction != null && message != null) {
+            transaction.received(eventObserver, message, receiveContext);
+        }
+    }
+
+    /**
      * Acknowledge a message.
      *
      * @param env      the Ballerina environment, used to yield the strand while waiting
@@ -537,6 +634,8 @@ public class ConsumerActions {
      * @return null on success, BError on failure
      */
     public static BError acknowledge(Environment env, BObject consumer, BMap<BString, Object> message) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -549,12 +648,16 @@ public class ConsumerActions {
                         "Cannot acknowledge: native message not found");
             }
 
-            Object result = CommonUtils.executeBlocking(env, nativeMessage::ackMessage);
+            SolaceEventTracingUtil.traceSettlement(callContext, SolaceEventConstants.OUTCOME_ACCEPTED, nativeMessage,
+                    message);
+            Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(nativeMessage::ackMessage));
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_ACKNOWLEDGE);
+                eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, (BError) result);
                 return (BError) result;
             }
             SolaceMetricsUtil.reportAck(consumer);
+            eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             throw e.panic();
@@ -574,6 +677,9 @@ public class ConsumerActions {
      * @return null on success, BError on failure
      */
     public static BError nack(Environment env, BObject consumer, BMap<BString, Object> message, boolean requeue) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
+        String eventOutcome = requeue ? SolaceEventConstants.OUTCOME_RELEASED : SolaceEventConstants.OUTCOME_REJECTED;
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -586,16 +692,18 @@ public class ConsumerActions {
             }
 
             // Use settle() with appropriate outcome
-            Object result = CommonUtils.executeBlocking(env, () -> {
+            SolaceEventTracingUtil.traceSettlement(callContext, eventOutcome, nativeMessage, message);
+            Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(() -> {
                 XMLMessage.Outcome outcome = requeue ? XMLMessage.Outcome.FAILED : XMLMessage.Outcome.REJECTED;
                 nativeMessage.settle(outcome);
-                return null;
-            });
+            }));
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_NACK);
+                eventObserver.settled(nativeMessage, eventOutcome, (BError) result);
                 return (BError) result;
             }
             SolaceMetricsUtil.reportNack(consumer, requeue);
+            eventObserver.settled(nativeMessage, eventOutcome, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             throw e.panic();
@@ -613,6 +721,8 @@ public class ConsumerActions {
      * @return null on success, BError on failure
      */
     public static BError commit(Environment env, BObject consumer) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -633,7 +743,10 @@ public class ConsumerActions {
 
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) consumer.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::commit));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(consumer);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::commit)));
+            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_COMMIT);
@@ -657,6 +770,8 @@ public class ConsumerActions {
      * @return null on success, BError on failure
      */
     public static BError rollback(Environment env, BObject consumer) {
+        SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
+        ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -677,7 +792,10 @@ public class ConsumerActions {
 
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) consumer.getNativeData(NATIVE_TX_LOCK);
-            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock, txSession::rollback));
+            SolaceTransactionTrace.Ended transaction = SolaceTransactionTrace.endOf(consumer);
+            Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
+                    eventObserver.reachingBroker(txSession::rollback)));
+            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_ROLLBACK);
@@ -782,6 +900,7 @@ public class ConsumerActions {
         consumer.addNativeData(NATIVE_SESSION, null);
 
         SolaceSessionEventHandler.markDisconnected(consumer);
+        SolaceEventObserver.of(consumer).closed();
 
         if (firstError != null) {
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_CLOSE);

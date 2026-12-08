@@ -25,9 +25,12 @@ import com.solacesystems.jcsmp.XMLMessageListener;
 import io.ballerina.lib.solace.common.BallerinaSolaceDatabindingException;
 import io.ballerina.lib.solace.common.CommonUtils;
 import io.ballerina.lib.solace.consumer.MessageConverter;
+import io.ballerina.lib.solace.observability.SolaceEventConstants;
+import io.ballerina.lib.solace.observability.SolaceEventObserver;
+import io.ballerina.lib.solace.observability.SolaceEventTracingUtil;
 import io.ballerina.lib.solace.observability.SolaceMetricsUtil;
-import io.ballerina.lib.solace.observability.SolaceObserverContext;
 import io.ballerina.lib.solace.observability.SolaceTracingUtil;
+import io.ballerina.lib.solace.observability.SolaceTransactionTrace;
 import io.ballerina.runtime.api.Runtime;
 import io.ballerina.runtime.api.concurrent.StrandMetadata;
 import io.ballerina.runtime.api.creators.ValueCreator;
@@ -36,7 +39,8 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.observability.ObservabilityConstants;
-import io.ballerina.runtime.observability.ObserveUtils;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.runtime.observability.tracer.BSpan;
 
 import java.io.PrintStream;
 import java.util.HashMap;
@@ -45,8 +49,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
-import static io.ballerina.lib.solace.observability.SolaceObservabilityConstants.CONTEXT_CONSUMER;
 import static io.ballerina.lib.solace.observability.SolaceObservabilityConstants.ERROR_TYPE_ACKNOWLEDGE;
 import static io.ballerina.lib.solace.observability.SolaceObservabilityConstants.ERROR_TYPE_DISPATCH;
 import static io.ballerina.lib.solace.observability.SolaceObservabilityConstants.ERROR_TYPE_NACK;
@@ -104,41 +109,78 @@ final class SolaceMessageListener implements XMLMessageListener {
     public void onReceive(BytesXMLMessage message) {
         // Convert on the JCSMP delivery thread (copies the payload, safe for direct messages), then hand off so the
         // delivery thread is never blocked by the service call or a blocking settlement.
+        SolaceEventObserver eventObserver = eventObserver();
+        eventObserver.received(message);
+        eventObserver.linkState(true);
+        long bindStartNanos = System.nanoTime();
         BMap<BString, Object> ballerinaMessage;
         try {
             ballerinaMessage = MessageConverter.toBallerinaMessage(message,
                     ValueCreator.createTypedescValue(nativeService.getMessagePayloadType()));
         } catch (BallerinaSolaceDatabindingException e) {
+            eventObserver.bound(bindStartNanos, e);
+            joinTransaction(eventObserver, message, null);
             // The message could not be bound to the service's declared type - a receive-side failure.
             submitUnlessSkipped(() -> {
-                dispatchError(CommonUtils.createError(e.getMessage()), null, ERROR_TYPE_RECEIVE);
-                settleUndelivered(message, XMLMessage.Outcome.REJECTED);
+                ObserverContext errorContext =
+                        dispatchError(CommonUtils.createError(e.getMessage()), null, ERROR_TYPE_RECEIVE);
+                settleUndelivered(message, XMLMessage.Outcome.REJECTED, errorContext);
             });
             return;
         } catch (Throwable t) {
+            eventObserver.bound(bindStartNanos, t);
+            joinTransaction(eventObserver, message, null);
             // The broker delivered a message the connector could not decode - a receive-side failure. Converting the
             // same message fails the same way, so only a JVM Error (such as running out of memory) is requeued.
             submitUnlessSkipped(() -> {
-                dispatchError(CommonUtils.createError("Failed to convert message",
+                ObserverContext errorContext = dispatchError(CommonUtils.createError("Failed to convert message",
                         t instanceof Exception e ? e : new Exception(t)), null, ERROR_TYPE_RECEIVE);
                 settleUndelivered(message, t instanceof Exception ? XMLMessage.Outcome.REJECTED
-                        : XMLMessage.Outcome.FAILED);
+                        : XMLMessage.Outcome.FAILED, errorContext);
             });
             return;
         }
+        eventObserver.bound(bindStartNanos, null);
+        // The record keeps the handler span once the runtime starts it, so a commit can link to it
+        joinTransaction(eventObserver, message, ballerinaMessage);
         SolaceMetricsUtil.reportConsume(url, vpn, destination, destinationKind,
                 CommonUtils.getPayloadSize(ballerinaMessage), CommonUtils.isRedelivered(ballerinaMessage));
         Map<String, String> traceContext = SolaceTracingUtil.extractTraceContextHeaders(ballerinaMessage);
         submitUnlessSkipped(() -> deliver(message, ballerinaMessage, traceContext));
     }
 
+    private SolaceEventObserver eventObserver() {
+        return SolaceEventObserver.of(caller);
+    }
+
+    /**
+     * Adds a message delivered on a transacted session to the listener's current transaction, which the next
+     * {@code caller->commit()} or {@code rollback()} settles.
+     */
+    private void joinTransaction(SolaceEventObserver eventObserver, BytesXMLMessage message, Object spanSource) {
+        SolaceTransactionTrace transaction = SolaceTransactionTrace.of(caller);
+        if (transaction != null) {
+            transaction.received(eventObserver, message, spanSource);
+        }
+    }
+
     private void deliver(BytesXMLMessage message, BMap<BString, Object> ballerinaMessage,
                          Map<String, String> traceContext) {
         long startNanos = System.nanoTime();
         boolean processed = false;
+        ObserverContext handlerContext = SolaceEventTracingUtil.createHandlerContext(eventObserver(),
+                SolaceEventConstants.HANDLER_ON_MESSAGE, message, ballerinaMessage, traceContext, url, vpn,
+                destination, destinationKind);
         try {
-            Object result = invokeOnMessage(ballerinaMessage, traceContext);
-            if (result instanceof BError bError) {
+            CallOutcome outcome = invokeOnMessage(ballerinaMessage, handlerContext);
+            Object result = outcome.result();
+            if (outcome.failure() instanceof BError panic) {
+                dispatchError(panic, traceContext, ERROR_TYPE_DISPATCH);
+            } else if (outcome.failure() != null) {
+                Throwable t = outcome.failure();
+                dispatchError(CommonUtils.createError("Failed to dispatch message to service",
+                        t instanceof Exception e ? e : new Exception(t)), traceContext, ERROR_TYPE_DISPATCH);
+            } else if (result instanceof BError bError) {
                 dispatchError(bError, traceContext, ERROR_TYPE_DISPATCH);
             } else {
                 processed = true;
@@ -151,7 +193,7 @@ final class SolaceMessageListener implements XMLMessageListener {
         } finally {
             if (autoAck) {
                 settle(message, processed ? XMLMessage.Outcome.ACCEPTED : XMLMessage.Outcome.FAILED,
-                        traceContext);
+                        traceContext, handlerContext, SolaceEventConstants.NONE);
             }
             SolaceMetricsUtil.reportProcessDuration(url, vpn, destination, destinationKind,
                     System.nanoTime() - startNanos);
@@ -161,20 +203,39 @@ final class SolaceMessageListener implements XMLMessageListener {
     /**
      * Settles a message that never reached {@code onMessage} on a non-transacted guaranteed flow, in either ack mode:
      * REJECTED when converting it fails the same way every time, FAILED when a possibly transient JVM error stopped it.
+     *
+     * @param errorContext the observer context of the {@code onError} run that reported it, or {@code null}
      */
-    private void settleUndelivered(BytesXMLMessage message, XMLMessage.Outcome outcome) {
+    private void settleUndelivered(BytesXMLMessage message, XMLMessage.Outcome outcome,
+                                   ObserverContext errorContext) {
         if (nonTransactedFlow) {
             SolaceMetricsUtil.reportConsume(url, vpn, destination, destinationKind,
                     message.getContentLength() + message.getAttachmentContentLength(), message.getRedelivered());
-            settle(message, outcome, null);
+            settle(message, outcome, null, errorContext, outcome == XMLMessage.Outcome.REJECTED
+                    ? SolaceEventConstants.REASON_VALIDATION_FAILED : SolaceEventConstants.NONE);
+        } else {
+            // A direct message is gone; one on a transacted session waits for the next commit or rollback
+            eventObserver().undelivered(message, null, null);
         }
     }
 
     /**
      * Settles a message on behalf of the service and counts it like {@code caller->ack()}/{@code nack()}. A failure
      * is reported as an ack or nack error, matching the outcome, since it is the broker's rather than the service's.
+     *
+     * @param parentContext the handler or {@code onError} run the settlement span belongs to, or {@code null}
+     * @param reason        why the listener settled the message this way, for the {@code event_*} metrics
      */
-    private void settle(BytesXMLMessage message, XMLMessage.Outcome outcome, Map<String, String> traceContext) {
+    private void settle(BytesXMLMessage message, XMLMessage.Outcome outcome, Map<String, String> traceContext,
+                        ObserverContext parentContext, String reason) {
+        SolaceEventObserver eventObserver = eventObserver();
+        String eventOutcome = outcomeOf(outcome);
+        long startNanos = System.nanoTime();
+        BSpan settleSpan = SolaceEventTracingUtil.startSettleSpan(parentContext, eventObserver,
+                SolaceEventConstants.OBJECT_LISTENER, outcome == XMLMessage.Outcome.ACCEPTED
+                        ? SolaceEventConstants.ACTION_ACK : SolaceEventConstants.ACTION_NACK,
+                eventOutcome, reason, message);
+        Throwable failure = null;
         try {
             if (outcome == XMLMessage.Outcome.ACCEPTED) {
                 message.ackMessage();
@@ -184,59 +245,125 @@ final class SolaceMessageListener implements XMLMessageListener {
                 SolaceMetricsUtil.reportNack(caller, outcome == XMLMessage.Outcome.FAILED);
             }
         } catch (Throwable t) {
+            failure = t;
+            eventObserver.failed(t);
             dispatchError(CommonUtils.createError("Failed to settle message",
                     t instanceof Exception e ? e : new Exception(t)), traceContext,
                     outcome == XMLMessage.Outcome.ACCEPTED ? ERROR_TYPE_ACKNOWLEDGE : ERROR_TYPE_NACK);
+        } finally {
+            eventObserver.autoSettled(message, eventOutcome, reason, startNanos, failure);
+            SolaceEventTracingUtil.finishSpan(settleSpan, failure != null);
         }
+    }
+
+    private static String outcomeOf(XMLMessage.Outcome outcome) {
+        return switch (outcome) {
+            case ACCEPTED -> SolaceEventConstants.OUTCOME_ACCEPTED;
+            case REJECTED -> SolaceEventConstants.OUTCOME_REJECTED;
+            default -> SolaceEventConstants.OUTCOME_RELEASED;
+        };
     }
 
     @Override
     public void onException(JCSMPException exception) {
         // A flow-level failure raised by JCSMP itself - a genuine receive-side error.
+        eventObserver().failed(exception);
         submit(() -> dispatchError(CommonUtils.createError("Solace consumer flow error", exception),
                 null, ERROR_TYPE_RECEIVE));
     }
 
-    private Object invokeOnMessage(BMap<BString, Object> ballerinaMessage, Map<String, String> traceContext) {
+    private CallOutcome invokeOnMessage(BMap<BString, Object> ballerinaMessage, ObserverContext handlerContext) {
         StrandMetadata metadata =
-                new StrandMetadata(nativeService.isOnMessageMethodIsolated(), tracingProperties(traceContext));
+                new StrandMetadata(nativeService.isOnMessageMethodIsolated(), observerProperties(handlerContext));
         if (nativeService.hasCaller()) {
-            return runtime.callMethod(nativeService.getConsumerService(), ON_MESSAGE, metadata, ballerinaMessage,
-                    caller);
+            return callOnNewThread(() -> runtime.callMethod(nativeService.getConsumerService(), ON_MESSAGE, metadata,
+                    ballerinaMessage, caller));
         }
-        return runtime.callMethod(nativeService.getConsumerService(), ON_MESSAGE, metadata, ballerinaMessage);
+        return callOnNewThread(() -> runtime.callMethod(nativeService.getConsumerService(), ON_MESSAGE, metadata,
+                ballerinaMessage));
     }
 
-    private void dispatchError(BError error, Map<String, String> traceContext, String errorType) {
+    /**
+     * Calls the service from a new virtual thread and waits for it, so the dispatch order is kept. Called again and
+     * again from the same dispatch thread, the runtime ignores the observer context in the strand properties after
+     * the first call, which detaches every later handler span from its publisher and drops the connector's tags.
+     */
+    private static CallOutcome callOnNewThread(Supplier<Object> call) {
+        AtomicReference<CallOutcome> outcome = new AtomicReference<>();
+        Thread thread = Thread.ofVirtual().name("solace-listener-call").start(() -> {
+            try {
+                outcome.set(new CallOutcome(call.get(), null));
+            } catch (Throwable t) {
+                outcome.set(new CallOutcome(null, t));
+            }
+        });
+        boolean interrupted = false;
+        while (true) {
+            try {
+                thread.join();
+                break;
+            } catch (InterruptedException e) {
+                // The call is still running and owns the message; wait for it, as the single dispatch thread did
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return outcome.get();
+    }
+
+    /**
+     * What a service call returned, or what it threw.
+     *
+     * @param result  the value the service method returned
+     * @param failure what the call threw, such as a panic of the service, or {@code null}
+     */
+    private record CallOutcome(Object result, Throwable failure) {
+    }
+
+    /**
+     * Reports an error to the service's {@code onError} method.
+     *
+     * @return the observer context of the {@code onError} run, or {@code null} when there is none
+     */
+    private ObserverContext dispatchError(BError error, Map<String, String> traceContext, String errorType) {
         SolaceMetricsUtil.reportConsumerError(url, vpn, destination, destinationKind, errorType);
         if (nativeService.getOnError().isEmpty()) {
             ERR_OUT.println("Unexpected error occurred while message processing: " + error.getMessage());
             error.printStackTrace();
-            return;
+            return null;
         }
+        ObserverContext errorContext = SolaceEventTracingUtil.createHandlerContext(eventObserver(),
+                SolaceEventConstants.HANDLER_ON_ERROR, null, null, traceContext, url, vpn, destination,
+                destinationKind);
         try {
             StrandMetadata metadata =
-                    new StrandMetadata(nativeService.isOnErrorMethodIsolated(), tracingProperties(traceContext));
-            runtime.callMethod(nativeService.getConsumerService(), ON_ERROR, metadata, error);
+                    new StrandMetadata(nativeService.isOnErrorMethodIsolated(), observerProperties(errorContext));
+            Throwable failure = callOnNewThread(() -> runtime.callMethod(nativeService.getConsumerService(), ON_ERROR,
+                    metadata, error)).failure();
+            if (failure != null) {
+                ERR_OUT.println("Unexpected error occurred while invoking the 'onError' method: "
+                        + (failure.getMessage() != null ? failure.getMessage() : failure));
+            }
         } catch (Throwable t) {
             // Surface secondary failures from the error handler instead of dropping them silently.
             ERR_OUT.println("Unexpected error occurred while invoking the 'onError' method: "
                     + (t.getMessage() != null ? t.getMessage() : t));
         }
+        return errorContext;
     }
 
-    private Map<String, Object> tracingProperties(Map<String, String> traceContext) {
-        if (!ObserveUtils.isTracingEnabled()) {
+    /**
+     * The strand properties that hand a handler run's observer context to the runtime. With tracing on, the context
+     * keeps the tags the connector has always put on handler spans, and continues the publisher's trace.
+     */
+    private static Map<String, Object> observerProperties(ObserverContext observerContext) {
+        if (observerContext == null) {
             return null;
         }
-        SolaceObserverContext ctx = new SolaceObserverContext(CONTEXT_CONSUMER, url, destination)
-                .withVpn(vpn)
-                .withDestinationKind(destinationKind);
-        if (traceContext != null && !traceContext.isEmpty()) {
-            ctx.addProperty(ObservabilityConstants.PROPERTY_TRACE_PROPERTIES, traceContext);
-        }
         Map<String, Object> properties = new HashMap<>();
-        properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, ctx);
+        properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, observerContext);
         return properties;
     }
 
@@ -269,6 +396,8 @@ final class SolaceMessageListener implements XMLMessageListener {
         stopping = true;
         dispatcher.shutdown();
         if (!graceful) {
+            // Messages not settled by now go back to the broker
+            eventObserver().closed();
             return;
         }
         try {
@@ -279,6 +408,8 @@ final class SolaceMessageListener implements XMLMessageListener {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for onMessage to complete", e);
+        } finally {
+            eventObserver().closed();
         }
     }
 }
