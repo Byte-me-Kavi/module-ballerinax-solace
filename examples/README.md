@@ -8,7 +8,7 @@ The `ballerinax/solace` connector provides practical examples illustrating usage
 
 3. [Transactional Inventory Sync](transactional-inventory-sync/Transactional%20Inventory%20Sync.md) - Apply inventory deltas from a queue within a transacted session, rolling back and safely discarding a bad update instead of corrupting inventory state. Shows transacted consumption with `commit`/`rollback`.
 
-4. [Payment Processing](payment-processing/Payment%20Processing.md) - Reject an invalid payment outright while retrying one that hits a simulated transient failure. Shows negative acknowledgement (`nack`) and the difference between rejecting a message to the dead message queue and requeuing it for redelivery.
+4. [Payment Processing](payment-processing/Payment%20Processing.md) - Reject an invalid payment outright while retrying one that hits a simulated transient failure. Shows negative acknowledgement (`nack`) and the difference between rejecting a message, which the broker can route to a dead message queue, and requeuing it for redelivery.
 
 ## Prerequisites
 

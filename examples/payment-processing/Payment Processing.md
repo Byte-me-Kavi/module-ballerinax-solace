@@ -2,7 +2,7 @@
 
 This example demonstrates negative acknowledgement (`nack`): the difference between rejecting a message outright and requeuing it for another attempt.
 
-A `payment_publisher` sends payments to a `payments` queue, including one with an invalid (negative) amount - simulating bad data from an upstream system - and one that the `payment_worker` treats as hitting a transient downstream outage on its first delivery. The worker is a `solace:Listener` service with `ackMode: solace:CLIENT_ACK`. For the invalid payment it calls `caller->nack(message, requeue = false)`, which rejects the message instead of having it redelivered - retrying bad data would never make it valid - so the broker moves it to the dead message queue. The publisher sends every payment with `dmqEligible: true` because brokers differ in whether that flag decides the outcome: where the message VPN honours the publisher's flag (`allowDmqEligibleEndpointOverrideEnabled` set to `false`), a rejected message reaches the dead message queue only if it is DMQ-eligible and is discarded otherwise, while with the broker default the queue's settings apply and a rejected message reaches the dead message queue either way. For the payment simulating a transient failure the worker calls `caller->nack(message, requeue = true)` instead, so the broker redelivers it; the worker succeeds on that redelivered attempt (detected via `message.redelivered`).
+A `payment_publisher` sends payments to a `payments` queue, including one with an invalid (negative) amount - simulating bad data from an upstream system - and one that the `payment_worker` treats as hitting a transient downstream outage on its first delivery. The worker is a `solace:Listener` service with `ackMode: solace:CLIENT_ACK`. For the invalid payment it calls `caller->nack(message, requeue = false)`, which rejects the message instead of having it redelivered - retrying bad data would never make it valid - so the broker moves it to the `payments` queue's dead message queue. That needs a broker that lets the queue decide: the message VPN's `allowDmqEligibleEndpointOverrideEnabled` set to `true` (the default only on new installations of broker 10.25.10 and later) and the queue's `respectDmqEligibleEnabled` left `false` (its default). Otherwise the broker honours the publisher's DMQ-eligible flag and discards the rejected payment, since the publisher does not mark payments as DMQ-eligible. For the payment simulating a transient failure the worker calls `caller->nack(message, requeue = true)` instead, so the broker redelivers it; the worker succeeds on that redelivered attempt (detected via `message.redelivered`).
 
 This shows how `nack`'s `requeue` flag lets a service distinguish "this will never succeed, stop retrying" from "this might succeed if tried again" - a distinction plain acknowledgement (or leaving a message unacknowledged, as in the [Order Fulfillment](../order-fulfillment/Order%20Fulfillment.md) example) can't express.
 
@@ -22,6 +22,14 @@ curl -X POST -u admin:admin -H 'Content-Type: application/json' \
   -d '{"queueName":"#DEAD_MSG_QUEUE","accessType":"exclusive","permission":"delete","ingressEnabled":true,"egressEnabled":true}'
 ```
 
+Make sure the message VPN lets the queue decide whether a rejected message reaches the dead message queue. The setting needs broker 10.25.10 or later and permission to change the message VPN; without it, `PAY-2` is discarded instead of moved to `#DEAD_MSG_QUEUE`:
+
+```bash
+curl -X PATCH -u admin:admin -H 'Content-Type: application/json' \
+  http://localhost:8080/SEMP/v2/config/msgVpns/default \
+  -d '{"allowDmqEligibleEndpointOverrideEnabled":true}'
+```
+
 ## Running the Example
 
 Run the publisher first to submit the payments:
@@ -38,4 +46,4 @@ cd payment_worker
 bal run
 ```
 
-Expected log output: `PAY-1` is processed immediately. `PAY-2` is rejected with a warning and never seen again by the worker (moved to `#DEAD_MSG_QUEUE`). `PAY-3` logs a "simulating a transient downstream failure" warning on its first delivery, then is processed successfully once redelivered (`redelivered=true`). The worker keeps running afterwards - press Ctrl+C to stop it.
+Expected log output: `PAY-1` is processed immediately. `PAY-2` is rejected with a warning and never seen again by the worker (moved to `#DEAD_MSG_QUEUE`, given the setup above). `PAY-3` logs a "simulating a transient downstream failure" warning on its first delivery, then is processed successfully once redelivered (`redelivered=true`). The worker keeps running afterwards - press Ctrl+C to stop it.

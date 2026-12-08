@@ -29,11 +29,9 @@ public function main() returns error? {
     ];
 
     foreach Payment payment in payments {
-        // dmqEligible: a payment the worker rejects moves to the dead message queue instead of being discarded.
         check producer->send({
             payload: payment,
-            deliveryMode: solace:PERSISTENT,
-            dmqEligible: true
+            deliveryMode: solace:PERSISTENT
         }, {queueName: PAYMENTS_QUEUE});
         log:printInfo("Payment submitted", paymentId = payment.paymentId, amount = payment.amount);
     }
