@@ -57,6 +57,9 @@ type StringPayloadMessage record {|
 |};
 
 // Producer test queues
+const string DMQ_FLAG_QUEUE = "test/dmq/flag/queue";
+const string DMQ_REJECT_QUEUE = "test/dmq/reject/queue";
+const string DMQ_REJECT_DEAD_MESSAGE_QUEUE = "test/dmq/reject/dmq";
 const string PRODUCER_INIT_QUEUE = "test/producer/init/queue";
 const string PRODUCER_TEXT_QUEUE = "test/producer/text/queue";
 const string PRODUCER_BINARY_QUEUE = "test/producer/binary/queue";
@@ -167,6 +170,9 @@ const string BINDING_SVC_NO_ONERROR_QUEUE = "test/binding/service/noonerror/queu
 
 // Synchronous consumer (client) data-binding queues - same sharing rationale as above.
 const string BINDING_CLIENT_POSITIVE_QUEUE = "test/binding/client/positive/queue";
+const string BINDING_CLIENT_CLOSED_RECORD_QUEUE = "test/binding/client/closed-record/queue";
+const string BINDING_CLIENT_NEVER_FIELD_QUEUE = "test/binding/client/never-field/queue";
+const string BINDING_CLIENT_REQUIRED_FIELD_QUEUE = "test/binding/client/required-field/queue";
 const string BINDING_CLIENT_MISMATCH_STRING_QUEUE = "test/binding/client/mismatch/string/queue";
 const string BINDING_CLIENT_MISMATCH_INT_QUEUE = "test/binding/client/mismatch/int/queue";
 const string BINDING_CLIENT_ACK_MISMATCH_QUEUE = "test/binding/client/clientack/mismatch/queue";

@@ -34,8 +34,8 @@ service on paymentListener {
         if payment.amount <= 0d {
             log:printWarn("Rejecting payment with invalid amount", paymentId = payment.paymentId,
                     amount = payment.amount);
-            // requeue = false: the broker moves the message straight to the dead message queue
-            // instead of redelivering it - retrying bad data would never make it valid.
+            // requeue = false: the broker rejects the message instead of redelivering it, and routes it to the
+            // queue's dead message queue if its DMQ configuration allows - retrying bad data would never make it valid.
             check caller->nack(message, requeue = false);
             return;
         }

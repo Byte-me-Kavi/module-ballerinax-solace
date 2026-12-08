@@ -22,9 +22,11 @@ import com.solace.messaging.trace.propagation.MessageTracingSupport;
 import com.solace.messaging.trace.propagation.TraceContext;
 import com.solace.messaging.trace.propagation.TraceContextSetter;
 import com.solacesystems.jcsmp.JCSMPFactory;
+import com.solacesystems.jcsmp.SDTException;
 import com.solacesystems.jcsmp.SDTMap;
 import com.solacesystems.jcsmp.XMLMessage;
 import io.ballerina.runtime.api.Environment;
+import io.ballerina.runtime.api.creators.ValueCreator;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
@@ -39,6 +41,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
 
+import static io.ballerina.lib.solace.common.Constants.NATIVE_MESSAGE;
 import static io.ballerina.lib.solace.common.MessageFieldConstants.PROPERTIES_KEY;
 import static io.ballerina.lib.solace.observability.SolaceMetricsUtil.getDestination;
 import static io.ballerina.lib.solace.observability.SolaceMetricsUtil.getUrl;
@@ -105,7 +108,8 @@ public class SolaceTracingUtil {
     }
 
     /**
-     * Reads the trace-context entries (if any) out of a received Ballerina message's {@code properties} field.
+     * Reads the trace-context entries (if any) out of a received Ballerina message's {@code properties} field, or
+     * out of the native message when the message type does not declare {@code properties}.
      *
      * @param message the Ballerina message record
      * @return a (possibly empty) carrier map of the trace-context entries found
@@ -117,14 +121,39 @@ public class SolaceTracingUtil {
             return carrier;
         }
         Object propsObj = message.get(PROPERTIES_KEY);
-        if (!(propsObj instanceof BMap)) {
+        BMap<BString, Object> props;
+        if (propsObj instanceof BMap) {
+            props = (BMap<BString, Object>) propsObj;
+        } else if (message.getNativeData(NATIVE_MESSAGE) instanceof XMLMessage xmlMessage) {
+            props = nativeTraceProperties(xmlMessage);
+        } else {
             return carrier;
         }
-        BMap<BString, Object> props = (BMap<BString, Object>) propsObj;
         for (String field : propagationFields()) {
             putIfPresent(carrier, props, field);
         }
         return carrier;
+    }
+
+    /**
+     * Collects the trace-context entries of a received message the same way the consumer surfaces them as properties.
+     */
+    private static BMap<BString, Object> nativeTraceProperties(XMLMessage xmlMessage) {
+        BMap<BString, Object> props = ValueCreator.createMapValue();
+        SDTMap sdtProperties = xmlMessage.getProperties();
+        if (sdtProperties != null) {
+            for (String field : propagationFields()) {
+                try {
+                    Object value = sdtProperties.get(field);
+                    if (value != null) {
+                        props.put(StringUtils.fromString(field), StringUtils.fromString(value.toString()));
+                    }
+                } catch (SDTException ignored) {
+                }
+            }
+        }
+        surfaceNativeTraceContext(xmlMessage, props);
+        return props;
     }
 
     /**

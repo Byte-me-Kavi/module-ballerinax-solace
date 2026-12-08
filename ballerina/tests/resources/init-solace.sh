@@ -88,6 +88,26 @@ create_queue() {
         2>/dev/null
 }
 
+# Applies a SEMP PATCH that the tests depend on, retrying like create_queue and failing the setup if it never succeeds.
+patch_config() {
+    local path=$1
+    local body=$2
+
+    for attempt in 1 2 3 4 5; do
+        response=$(curl -s -w '\n%{http_code}' -X PATCH "$SEMP_URL/$path" \
+            -u "$AUTH" \
+            -H "Content-Type: application/json" \
+            -d "$body")
+        if [ "${response##*$'\n'}" = "200" ]; then
+            return
+        fi
+        sleep 3
+    done
+
+    echo "ERROR: Failed to PATCH '$path' with $body after 5 attempts: $response"
+    exit 1
+}
+
 # Function to create an OAuth2/OIDC authentication profile against the mock IdP.
 # role: "resource-server" (OAuth2 access-token auth) or "client" (OIDC ID-token auth).
 create_oauth_profile() {
@@ -210,6 +230,15 @@ curl -X POST "$SEMP_URL/msgVpns/$VPN/authorizationGroups" \
 create_oauth_profile "test_access_profile" "resource-server"
 create_oauth_profile "test_oidc_profile" "client"
 
+# DMQ eligibility test queues. The VPN honours the publisher's DMQ-eligible flag, as on brokers that set
+# allowDmqEligibleEndpointOverrideEnabled to false, so that only eligible messages reach a dead message queue.
+echo "Creating DMQ eligibility test queues..."
+patch_config "msgVpns/$VPN" '{"allowDmqEligibleEndpointOverrideEnabled": false}'
+create_queue "test/dmq/flag/queue"
+create_queue "test/dmq/reject/dmq"
+create_queue "test/dmq/reject/queue"
+patch_config "msgVpns/$VPN/queues/test%2Fdmq%2Freject%2Fqueue" '{"deadMsgQueue": "test/dmq/reject/dmq"}'
+
 # Listener test queues
 echo "Creating listener test queues..."
 create_queue "test/listener/autoack/queue"
@@ -256,6 +285,9 @@ create_queue "test/binding/service/clientack/stopping/queue"
 create_queue "test/binding/service/mismatch/record/queue"
 create_queue "test/binding/service/noonerror/queue"
 create_queue "test/binding/client/positive/queue"
+create_queue "test/binding/client/closed-record/queue"
+create_queue "test/binding/client/never-field/queue"
+create_queue "test/binding/client/required-field/queue"
 create_queue "test/binding/client/mismatch/string/queue"
 create_queue "test/binding/client/mismatch/int/queue"
 create_queue "test/binding/client/clientack/mismatch/queue"

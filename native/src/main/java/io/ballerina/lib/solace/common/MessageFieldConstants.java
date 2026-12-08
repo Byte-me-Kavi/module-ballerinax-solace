@@ -44,6 +44,7 @@ public class MessageFieldConstants {
     public static final BString EXPIRATION_KEY = StringUtils.fromString("expiration");
     public static final BString PROPERTIES_KEY = StringUtils.fromString("properties");
     public static final BString USER_DATA_KEY = StringUtils.fromString("userData");
+    public static final BString DMQ_ELIGIBLE_KEY = StringUtils.fromString("dmqEligible");
 
     public static final BString DESTINATION_KEY = StringUtils.fromString("destination");
 
