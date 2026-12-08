@@ -418,7 +418,7 @@ public class ProducerActions {
     public static BError commit(Environment env, BObject producer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -440,10 +440,10 @@ public class ProducerActions {
 
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(producer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    SolaceTransactionTrace.capturing(transaction, eventObserver.reachingBroker(txSession::commit))));
-            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
+                    SolaceTransactionTrace.ending(producer, transaction,
+                            eventObserver.reachingBroker(txSession::commit))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_COMMIT);
@@ -453,7 +453,7 @@ public class ProducerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, true, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, true, e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {
@@ -472,7 +472,7 @@ public class ProducerActions {
     public static BError rollback(Environment env, BObject producer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(producer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             Boolean transacted = (Boolean) producer.getNativeData(NATIVE_TRANSACTED);
             if (transacted == null || !transacted) {
@@ -494,10 +494,10 @@ public class ProducerActions {
 
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) producer.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(producer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(txSession::rollback)));
-            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
+                    SolaceTransactionTrace.ending(producer, transaction,
+                            eventObserver.reachingBroker(txSession::rollback))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, false, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportProducerError(producer, ERROR_TYPE_ROLLBACK);
@@ -507,7 +507,8 @@ public class ProducerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, false, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, false,
+                        e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {

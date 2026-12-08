@@ -277,8 +277,9 @@ public class ConsumerActions {
             Object result = CommonUtils.executeBlocking(env, () -> txLock == null
                     ? receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, timeoutMs, false, true,
                             bTypedesc, callContext)
-                    : receiveInTransaction(txLock, timeoutMs, sliceMs -> receiveOne(consumer, subscriptionType,
-                            flowReceiver, xmlConsumer, sliceMs, false, false, bTypedesc, callContext), consumer));
+                    : receiveInTransaction(txLock, timeoutMs, sliceMs -> recordedInTransaction(consumer, callContext,
+                            receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, sliceMs, false, false,
+                                    bTypedesc, callContext)), consumer));
 
             if (result == CONSUMER_CLOSED) {
                 return consumerClosedError();
@@ -302,7 +303,10 @@ public class ConsumerActions {
                 return bError;
             }
             reportReceiveOutcome(consumer, result);
-            reportEventReceived(consumer, callContext, result);
+            if (txLock == null) {
+                // A transacted receive was already recorded under the transaction's lock
+                reportEventReceived(consumer, callContext, result);
+            }
             return result;
         } catch (CommonUtils.StrandCancelledException e) {
             handleCancelledReceive(consumer, e.taskResult(), txLock != null);
@@ -311,6 +315,15 @@ public class ConsumerActions {
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_RECEIVE);
             return CommonUtils.createError("Failed to receive message", e);
         }
+    }
+
+    /**
+     * Records a message received on a transacted session while the session's lock is still held, so a commit or
+     * rollback on another strand ends the transaction either before the receive or after it is recorded.
+     */
+    private static Object recordedInTransaction(BObject consumer, ObserverContext callContext, Object result) {
+        reportEventReceived(consumer, callContext, result);
+        return result;
     }
 
     /**
@@ -408,10 +421,9 @@ public class ConsumerActions {
             return;
         }
         SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
-        eventObserver.received(message);
-        SolaceTransactionTrace transaction = SolaceTransactionTrace.of(consumer);
-        if (transaction != null) {
-            transaction.received(eventObserver, message, null);
+        if (!transacted) {
+            // A transacted receive was recorded under the transaction's lock before the strand was cancelled
+            eventObserver.received(message);
         }
         if (!Boolean.TRUE.equals(consumer.getNativeData(NATIVE_SETTLE_UNDELIVERED))) {
             String fate;
@@ -556,8 +568,8 @@ public class ConsumerActions {
                     return null;
                 }
                 try {
-                    return receiveOne(consumer, subscriptionType, flowReceiver, xmlConsumer, 0, true, false, bTypedesc,
-                            callContext);
+                    return recordedInTransaction(consumer, callContext, receiveOne(consumer, subscriptionType,
+                            flowReceiver, xmlConsumer, 0, true, false, bTypedesc, callContext));
                 } finally {
                     txLock.unlock();
                 }
@@ -579,7 +591,10 @@ public class ConsumerActions {
                 return bError;
             }
             reportReceiveOutcome(consumer, result);
-            reportEventReceived(consumer, callContext, result);
+            if (txLock == null) {
+                // A transacted receive was already recorded under the transaction's lock
+                reportEventReceived(consumer, callContext, result);
+            }
             return result;
         } catch (CommonUtils.StrandCancelledException e) {
             handleCancelledReceive(consumer, e.taskResult(), txLock != null);
@@ -636,6 +651,7 @@ public class ConsumerActions {
     public static BError acknowledge(Environment env, BObject consumer, BMap<BString, Object> message) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
+        XMLMessage settlingMessage = null;
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -650,6 +666,8 @@ public class ConsumerActions {
 
             SolaceEventTracingUtil.traceSettlement(callContext, SolaceEventConstants.OUTCOME_ACCEPTED, nativeMessage,
                     message);
+            eventObserver.settling(nativeMessage);
+            settlingMessage = nativeMessage;
             Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(nativeMessage::ackMessage));
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_ACKNOWLEDGE);
@@ -660,6 +678,8 @@ public class ConsumerActions {
             eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            eventObserver.settledOnCancel(settlingMessage, SolaceEventConstants.OUTCOME_ACCEPTED, e.taskCompleted(),
+                    e.taskResult(), e.panic());
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_ACKNOWLEDGE);
@@ -680,6 +700,7 @@ public class ConsumerActions {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
         String eventOutcome = requeue ? SolaceEventConstants.OUTCOME_RELEASED : SolaceEventConstants.OUTCOME_REJECTED;
+        XMLMessage settlingMessage = null;
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -693,6 +714,8 @@ public class ConsumerActions {
 
             // Use settle() with appropriate outcome
             SolaceEventTracingUtil.traceSettlement(callContext, eventOutcome, nativeMessage, message);
+            eventObserver.settling(nativeMessage);
+            settlingMessage = nativeMessage;
             Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(() -> {
                 XMLMessage.Outcome outcome = requeue ? XMLMessage.Outcome.FAILED : XMLMessage.Outcome.REJECTED;
                 nativeMessage.settle(outcome);
@@ -706,6 +729,8 @@ public class ConsumerActions {
             eventObserver.settled(nativeMessage, eventOutcome, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            eventObserver.settledOnCancel(settlingMessage, eventOutcome, e.taskCompleted(), e.taskResult(),
+                    e.panic());
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_NACK);
@@ -723,7 +748,7 @@ public class ConsumerActions {
     public static BError commit(Environment env, BObject consumer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -744,10 +769,10 @@ public class ConsumerActions {
 
             // Commit transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) consumer.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(consumer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    SolaceTransactionTrace.capturing(transaction, eventObserver.reachingBroker(txSession::commit))));
-            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
+                    SolaceTransactionTrace.ending(consumer, transaction,
+                            eventObserver.reachingBroker(txSession::commit))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, true, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_COMMIT);
@@ -757,7 +782,7 @@ public class ConsumerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, true, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, true, e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {
@@ -776,7 +801,7 @@ public class ConsumerActions {
     public static BError rollback(Environment env, BObject consumer) {
         SolaceEventObserver eventObserver = SolaceEventObserver.of(consumer);
         ObserverContext callContext = SolaceEventTracingUtil.startCall(env, eventObserver);
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             Boolean closed = (Boolean) consumer.getNativeData(NATIVE_CLOSED);
             if (closed != null && closed) {
@@ -797,10 +822,10 @@ public class ConsumerActions {
 
             // Rollback transaction on TransactedSession (blocking operation)
             ReentrantLock txLock = (ReentrantLock) consumer.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(consumer);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(txSession::rollback)));
-            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
+                    SolaceTransactionTrace.ending(consumer, transaction,
+                            eventObserver.reachingBroker(txSession::rollback))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, false, result instanceof BError);
 
             if (result instanceof BError) {
                 SolaceMetricsUtil.reportConsumerError(consumer, ERROR_TYPE_ROLLBACK);
@@ -810,7 +835,8 @@ public class ConsumerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, false, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, false,
+                        e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {

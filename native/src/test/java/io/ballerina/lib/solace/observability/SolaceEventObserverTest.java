@@ -28,13 +28,19 @@ import com.solacesystems.jcsmp.TextMessage;
 import com.solacesystems.jcsmp.XMLMessage;
 import com.solacesystems.jcsmp.transaction.RollbackException;
 import com.solacesystems.jcsmp.transaction.TransactionResultUnknownException;
+import io.ballerina.lib.solace.common.CommonUtils;
 import org.testng.annotations.Test;
 
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static io.ballerina.lib.solace.observability.SolaceEventConstants.NONE;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
@@ -241,15 +247,86 @@ public class SolaceEventObserverTest {
     }
 
     @Test
-    public void testSettlementAfterCloseKeepsTheReleasedOutcome() {
+    public void testStopDuringASettlementKeepsItsOutcome() {
         SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.EXPLICIT);
-        XMLMessage inFlight = message();
-        observer.received(inFlight);
-        // A stop releases the message while its handler is still running; the handler's late ack adds nothing
-        observer.closed();
-        observer.autoSettled(inFlight, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(), null);
-        observer.settled(inFlight, SolaceEventConstants.OUTCOME_ACCEPTED, null);
+        XMLMessage message = message();
+        observer.received(message);
+        // The ack has started (and may have succeeded) when an immediate or interrupted graceful stop runs
+        observer.settling(message);
+        assertEquals(observer.closed(), 0, "a message being settled must not be released by the stop");
+        assertEquals(observer.autoSettled(message, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(),
+                null), SolaceEventConstants.OUTCOME_ACCEPTED);
         assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testStopBeforeASettlementReleasesTheMessageOnce() {
+        SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.EXPLICIT);
+        XMLMessage message = message();
+        observer.received(message);
+        assertEquals(observer.closed(), 1, "an unsettled message is released by the stop");
+        // A settlement that only starts after the stop adds no second outcome
+        observer.settling(message);
+        assertNull(observer.autoSettled(message, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(),
+                null));
+        assertNull(observer.settled(message, SolaceEventConstants.OUTCOME_ACCEPTED, null));
+        assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testCancelledSettlementStillRecordsAnOutcome() {
+        SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.EXPLICIT);
+        XMLMessage acked = message();
+        XMLMessage interrupted = message();
+        observer.received(acked);
+        observer.received(interrupted);
+        observer.settling(acked);
+        observer.settling(interrupted);
+        observer.settledOnCancel(acked, SolaceEventConstants.OUTCOME_ACCEPTED, true, null, new RuntimeException());
+        observer.settledOnCancel(interrupted, SolaceEventConstants.OUTCOME_ACCEPTED, false, null,
+                new RuntimeException());
+        assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testSettlingIsOnlyForExplicitSettlement() {
+        SolaceEventObserver observer = observer(SolaceEventObserver.Settlement.TRANSACTED);
+        SolaceTransactionTrace transaction = new SolaceTransactionTrace();
+        XMLMessage message = message();
+        observer.received(message);
+        transaction.received(observer, message, null);
+        // An ack on a transacted consumer does not take the message away from its commit
+        observer.settling(message);
+        transaction.end().settle(SolaceEventConstants.OUTCOME_ACCEPTED, NONE);
+        assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testCommitIncludesASendRecordedUnderTheSameLock() throws Exception {
+        SolaceTransactionTrace transaction = new SolaceTransactionTrace();
+        ReentrantLock lock = new ReentrantLock();
+        CountDownLatch sendStarted = new CountDownLatch(1);
+        AtomicReference<Exception> senderFailure = new AtomicReference<>();
+        // The send holds the lock between the broker call and recording it, while a commit waits for the lock
+        Thread sender = new Thread(() -> {
+            try {
+                CommonUtils.serialized(lock, (CommonUtils.RunnableWithException) () -> {
+                    sendStarted.countDown();
+                    Thread.sleep(200);
+                    transaction.published(Map.of("traceparent", "00-a-b-01"));
+                }).run();
+            } catch (Exception e) {
+                senderFailure.set(e);
+            }
+        });
+        sender.start();
+        assertTrue(sendStarted.await(5, TimeUnit.SECONDS));
+        SolaceTransactionTrace.Pending pending = new SolaceTransactionTrace.Pending();
+        CommonUtils.serialized(lock, transaction.ending(pending, () -> { })).run();
+        sender.join();
+        assertNull(senderFailure.get());
+        assertEquals(pending.ended().operations(), 1, "the commit must include the send that held the lock");
+        assertEquals(transaction.end().operations(), 0);
     }
 
     @Test

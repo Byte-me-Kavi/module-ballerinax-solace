@@ -112,18 +112,38 @@ public final class SolaceTransactionTrace {
     }
 
     /**
-     * Ends the transaction of a Ballerina object's transacted session. Call it just before the commit or rollback,
-     * so an operation made while it runs belongs to the next transaction.
-     *
-     * @return the ended transaction, or {@code null} when the session is not transacted
+     * The transaction a commit or rollback ends, filled in once the call holds the transacted session's lock.
      */
-    public static Ended endOf(BObject owner) {
-        try {
-            SolaceTransactionTrace trace = of(owner);
-            return trace == null ? null : trace.end();
-        } catch (Throwable t) {
-            return null;
+    public static final class Pending {
+
+        private volatile Ended ended;
+
+        /**
+         * The ended transaction, or {@code null} when the call did not reach it or the session is not transacted.
+         */
+        public Ended ended() {
+            return ended;
         }
+    }
+
+    /**
+     * Wraps a commit or rollback so it ends the transaction of a Ballerina object's transacted session as its first
+     * step. Run the result under the session's lock: a send or receive recorded under the same lock then belongs to
+     * the transaction the broker commits or rolls back with it. What the call throws is kept, see
+     * {@link #capturing}.
+     */
+    public static CommonUtils.RunnableWithException ending(BObject owner, Pending pending,
+                                                           CommonUtils.RunnableWithException task) {
+        SolaceTransactionTrace trace = of(owner);
+        return trace == null ? task : trace.ending(pending, task);
+    }
+
+    CommonUtils.RunnableWithException ending(Pending pending, CommonUtils.RunnableWithException task) {
+        return () -> {
+            Ended ended = end();
+            pending.ended = ended;
+            capturing(ended, task).run();
+        };
     }
 
     /**

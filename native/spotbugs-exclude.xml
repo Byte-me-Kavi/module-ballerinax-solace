@@ -46,6 +46,12 @@
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
 
+    <!-- A commit or rollback hands the transaction it ended to SolaceTransactionTrace.finish on purpose. -->
+    <Match>
+        <Class name="io.ballerina.lib.solace.observability.SolaceTransactionTrace$Pending"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+
     <!-- StrandCancelledException exposes the runtime's cancellation panic and the task's result so callers can rethrow
          the panic unchanged and undo the task's effect. It is never serialized. -->
     <Match>

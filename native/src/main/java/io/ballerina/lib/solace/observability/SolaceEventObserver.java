@@ -86,7 +86,10 @@ public final class SolaceEventObserver {
 
     // Messages handed out and not settled yet, by identity: JCSMP messages do not define equality
     private final Map<XMLMessage, Boolean> unsettled = new IdentityHashMap<>();
-    // Guards unsettled and closed, so a message received while the client closes is either drained or not tracked
+    // Messages whose ack or nack is in progress: a close leaves them to report their own outcome
+    private final Map<XMLMessage, Boolean> settling = new IdentityHashMap<>();
+    // Guards unsettled, settling and closed, so a message received while the client closes is either drained or not
+    // tracked
     private final Object trackingLock = new Object();
     private boolean closed = false;
 
@@ -328,33 +331,68 @@ public final class SolaceEventObserver {
     }
 
     /**
-     * Records the outcome of an ack or nack the application made. A failed settlement leaves the message with the
-     * broker, which delivers it again, so it counts as released.
+     * Marks a message whose ack or nack is about to run. A close that happens meanwhile does not release it: the
+     * settlement reports its own outcome when it finishes, through {@link #settled} or {@link #autoSettled}.
      */
-    public void settled(XMLMessage message, String outcome, Throwable error) {
+    public void settling(XMLMessage message) {
+        // Only an explicit ack or nack settles a message; in a transaction the commit or rollback does
         if (!enabled || message == null || settlement != Settlement.EXPLICIT) {
             return;
         }
-        settle(message, outcome, NONE, error);
+        synchronized (trackingLock) {
+            if (unsettled.remove(message) != null) {
+                settling.put(message, Boolean.TRUE);
+            }
+        }
     }
 
-    private void settle(XMLMessage message, String outcome, String reason, Throwable error) {
+    /**
+     * Records the outcome of an ack or nack the application made. A failed settlement leaves the message with the
+     * broker, which delivers it again, so it counts as released.
+     *
+     * @return the outcome recorded, or {@code null} when none was
+     */
+    public String settled(XMLMessage message, String outcome, Throwable error) {
+        if (!enabled || message == null || settlement != Settlement.EXPLICIT) {
+            return null;
+        }
+        return settle(message, outcome, NONE, error);
+    }
+
+    /**
+     * Records an ack or nack whose strand was cancelled while it waited. If the call completed without an error its
+     * outcome stands; otherwise the message stays with the broker and counts as released.
+     *
+     * @param message the message marked with {@link #settling}, or {@code null} when it was not reached
+     */
+    public void settledOnCancel(XMLMessage message, String outcome, boolean taskCompleted, Object taskResult,
+                                Throwable cancellation) {
+        if (message == null) {
+            return;
+        }
+        settled(message, outcome, taskCompleted && !(taskResult instanceof BError) ? null : cancellation);
+    }
+
+    private String settle(XMLMessage message, String outcome, String reason, Throwable error) {
         boolean tracked;
         boolean afterClose;
         synchronized (trackingLock) {
-            tracked = unsettled.remove(message) != null;
+            // Both maps are checked: the message is in at most one of them
+            tracked = unsettled.remove(message) != null | settling.remove(message) != null;
             afterClose = closed;
         }
         if (!tracked && afterClose) {
-            // Closing already counted this message as released; a settlement still finishing must not add a second
-            // outcome for it
-            return;
+            // Closing released this message before its settlement started, so the release is its only outcome
+            return null;
         }
+        String recorded = null;
         if (error == null) {
+            recorded = outcome;
             SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                     SolaceEventConstants.STAGE_SETTLED, outcome, reason, handlerName(), 1);
         } else if (tracked) {
             // An untracked message was settled before, so this failure is not a second outcome for it
+            recorded = SolaceEventConstants.OUTCOME_RELEASED;
             SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                     SolaceEventConstants.STAGE_SETTLED, SolaceEventConstants.OUTCOME_RELEASED,
                     SolaceEventConstants.REASON_ACK_FAILED, handlerName(), 1);
@@ -362,18 +400,21 @@ public final class SolaceEventObserver {
         if (tracked) {
             reportInflight(-1);
         }
+        return recorded;
     }
 
     /**
      * Records a settlement the listener makes on its own in AUTO_ACK mode, which the runtime does not time.
+     *
+     * @return the outcome recorded, or {@code null} when none was
      */
-    public void autoSettled(XMLMessage message, String outcome, String reason, long startNanos, Throwable error) {
+    public String autoSettled(XMLMessage message, String outcome, String reason, long startNanos, Throwable error) {
         if (!enabled || message == null) {
-            return;
+            return null;
         }
         SolaceEventMetricsUtil.reportInternalOperationDuration(destinationContext(),
                 SolaceEventConstants.OPERATION_SETTLE, errorType(error), seconds(startNanos));
-        settle(message, outcome, reason, error);
+        return settle(message, outcome, reason, error);
     }
 
     /**
@@ -401,11 +442,14 @@ public final class SolaceEventObserver {
 
     /**
      * Records the client, listener or service being closed. Unsettled messages go back to the broker, and the
-     * session of a client or listener is no longer a link.
+     * session of a client or listener is no longer a link. A message whose ack or nack is in progress is left to
+     * report its own outcome.
+     *
+     * @return the number of messages counted as released
      */
-    public void closed() {
+    public int closed() {
         if (!enabled) {
-            return;
+            return 0;
         }
         int released;
         synchronized (trackingLock) {
@@ -420,11 +464,12 @@ public final class SolaceEventObserver {
         if (closesLink) {
             linkOwner.linkClosed();
         }
+        return released;
     }
 
     int inflight() {
         synchronized (trackingLock) {
-            return unsettled.size();
+            return unsettled.size() + settling.size();
         }
     }
 

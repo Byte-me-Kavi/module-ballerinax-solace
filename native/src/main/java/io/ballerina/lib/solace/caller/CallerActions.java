@@ -92,6 +92,7 @@ public class CallerActions {
             LOGGER.warning(String.format(AUTO_ACK_SETTLE_WARNING, "ack()"));
             return null;
         }
+        XMLMessage settlingMessage = null;
         try {
             XMLMessage nativeMessage = MessageConverter.extractNativeMessage(message);
             if (nativeMessage == null) {
@@ -100,6 +101,8 @@ public class CallerActions {
             }
             SolaceEventTracingUtil.traceSettlement(callContext, SolaceEventConstants.OUTCOME_ACCEPTED, nativeMessage,
                     message);
+            eventObserver.settling(nativeMessage);
+            settlingMessage = nativeMessage;
             Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(nativeMessage::ackMessage));
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ACKNOWLEDGE);
@@ -110,6 +113,8 @@ public class CallerActions {
             eventObserver.settled(nativeMessage, SolaceEventConstants.OUTCOME_ACCEPTED, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            eventObserver.settledOnCancel(settlingMessage, SolaceEventConstants.OUTCOME_ACCEPTED, e.taskCompleted(),
+                    e.taskResult(), e.panic());
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ACKNOWLEDGE);
@@ -137,12 +142,15 @@ public class CallerActions {
             LOGGER.warning(String.format(AUTO_ACK_SETTLE_WARNING, "nack()"));
             return null;
         }
+        XMLMessage settlingMessage = null;
         try {
             XMLMessage nativeMessage = MessageConverter.extractNativeMessage(message);
             if (nativeMessage == null) {
                 return reportConsumerFailure(caller, ERROR_TYPE_NACK, "Cannot NACK: native message not found");
             }
             SolaceEventTracingUtil.traceSettlement(callContext, eventOutcome, nativeMessage, message);
+            eventObserver.settling(nativeMessage);
+            settlingMessage = nativeMessage;
             Object result = CommonUtils.executeBlocking(env, eventObserver.queuedLocally(() -> {
                 XMLMessage.Outcome outcome = requeue ? XMLMessage.Outcome.FAILED : XMLMessage.Outcome.REJECTED;
                 nativeMessage.settle(outcome);
@@ -156,6 +164,8 @@ public class CallerActions {
             eventObserver.settled(nativeMessage, eventOutcome, null);
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
+            eventObserver.settledOnCancel(settlingMessage, eventOutcome, e.taskCompleted(), e.taskResult(),
+                    e.panic());
             throw e.panic();
         } catch (Exception e) {
             SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_NACK);
@@ -179,13 +189,13 @@ public class CallerActions {
                     "commit() can only be called when the listener connection is transacted. "
                             + "Set transacted = true on the listener configuration to enable transactions.");
         }
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(caller);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    SolaceTransactionTrace.capturing(transaction, eventObserver.reachingBroker(txSession::commit))));
-            SolaceTransactionTrace.finish(transaction, callContext, true, result instanceof BError);
+                    SolaceTransactionTrace.ending(caller, transaction,
+                            eventObserver.reachingBroker(txSession::commit))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, true, result instanceof BError);
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_COMMIT);
                 return bError;
@@ -193,7 +203,7 @@ public class CallerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, true, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, true, e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {
@@ -218,13 +228,13 @@ public class CallerActions {
                     "rollback() can only be called when the listener connection is transacted. "
                             + "Set transacted = true on the listener configuration to enable transactions.");
         }
-        SolaceTransactionTrace.Ended transaction = null;
+        SolaceTransactionTrace.Pending transaction = new SolaceTransactionTrace.Pending();
         try {
             ReentrantLock txLock = (ReentrantLock) caller.getNativeData(NATIVE_TX_LOCK);
-            transaction = SolaceTransactionTrace.endOf(caller);
             Object result = CommonUtils.executeBlocking(env, CommonUtils.serialized(txLock,
-                    eventObserver.reachingBroker(txSession::rollback)));
-            SolaceTransactionTrace.finish(transaction, callContext, false, result instanceof BError);
+                    SolaceTransactionTrace.ending(caller, transaction,
+                            eventObserver.reachingBroker(txSession::rollback))));
+            SolaceTransactionTrace.finish(transaction.ended(), callContext, false, result instanceof BError);
             if (result instanceof BError bError) {
                 SolaceMetricsUtil.reportConsumerError(caller, ERROR_TYPE_ROLLBACK);
                 return bError;
@@ -232,7 +242,8 @@ public class CallerActions {
             return null;
         } catch (CommonUtils.StrandCancelledException e) {
             if (e.taskCompleted()) {
-                SolaceTransactionTrace.finish(transaction, callContext, false, e.taskResult() instanceof BError);
+                SolaceTransactionTrace.finish(transaction.ended(), callContext, false,
+                        e.taskResult() instanceof BError);
             }
             throw e.panic();
         } catch (Exception e) {

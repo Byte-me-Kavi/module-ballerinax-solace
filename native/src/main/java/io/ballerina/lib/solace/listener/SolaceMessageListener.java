@@ -235,6 +235,8 @@ final class SolaceMessageListener implements XMLMessageListener {
                 SolaceEventConstants.OBJECT_LISTENER, outcome == XMLMessage.Outcome.ACCEPTED
                         ? SolaceEventConstants.ACTION_ACK : SolaceEventConstants.ACTION_NACK,
                 eventOutcome, reason, message);
+        // A stop from now on leaves this message to the outcome recorded below
+        eventObserver.settling(message);
         Throwable failure = null;
         try {
             if (outcome == XMLMessage.Outcome.ACCEPTED) {
