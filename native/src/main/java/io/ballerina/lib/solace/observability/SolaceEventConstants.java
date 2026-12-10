@@ -116,8 +116,12 @@ public final class SolaceEventConstants {
     public static final String REASON_COMMIT_FAILED = "commit_failed";
 
     static final String INPROGRESS_INFLIGHT = "inflight";
+    static final String INPROGRESS_BUFFERED = "buffered";
     static final String LINK_CONNECTION = "connection";
-    static final String OPERATION_SETTLE = "settle";
+    // The calls the listener makes on its own in AUTO_ACK mode: ackMessage() and settle() with a failed or rejected
+    // outcome
+    static final String OPERATION_ACK = "ack";
+    static final String OPERATION_NACK = "nack";
 
     // Tracing
     public static final String OBJECT_LISTENER = "Listener";

@@ -110,7 +110,8 @@ final class SolaceMessageListener implements XMLMessageListener {
         // Convert on the JCSMP delivery thread (copies the payload, safe for direct messages), then hand off so the
         // delivery thread is never blocked by the service call or a blocking settlement.
         SolaceEventObserver eventObserver = eventObserver();
-        eventObserver.received(message);
+        // Buffered while it waits in the dispatcher queue; in flight once a dispatch task takes it
+        eventObserver.received(message, true);
         eventObserver.linkState(true);
         long bindStartNanos = System.nanoTime();
         BMap<BString, Object> ballerinaMessage;
@@ -122,6 +123,7 @@ final class SolaceMessageListener implements XMLMessageListener {
             joinTransaction(eventObserver, message, null);
             // The message could not be bound to the service's declared type - a receive-side failure.
             submitUnlessSkipped(() -> {
+                eventObserver.dispatched(message);
                 ObserverContext errorContext =
                         dispatchError(CommonUtils.createError(e.getMessage()), null, ERROR_TYPE_RECEIVE);
                 settleUndelivered(message, XMLMessage.Outcome.REJECTED, errorContext);
@@ -133,6 +135,7 @@ final class SolaceMessageListener implements XMLMessageListener {
             // The broker delivered a message the connector could not decode - a receive-side failure. Converting the
             // same message fails the same way, so only a JVM Error (such as running out of memory) is requeued.
             submitUnlessSkipped(() -> {
+                eventObserver.dispatched(message);
                 ObserverContext errorContext = dispatchError(CommonUtils.createError("Failed to convert message",
                         t instanceof Exception e ? e : new Exception(t)), null, ERROR_TYPE_RECEIVE);
                 settleUndelivered(message, t instanceof Exception ? XMLMessage.Outcome.REJECTED
@@ -168,6 +171,7 @@ final class SolaceMessageListener implements XMLMessageListener {
                          Map<String, String> traceContext) {
         long startNanos = System.nanoTime();
         boolean processed = false;
+        eventObserver().dispatched(message);
         ObserverContext handlerContext = SolaceEventTracingUtil.createHandlerContext(eventObserver(),
                 SolaceEventConstants.HANDLER_ON_MESSAGE, message, ballerinaMessage, traceContext, url, vpn,
                 destination, destinationKind);

@@ -84,10 +84,12 @@ public final class SolaceEventObserver {
 
     private LinkState linkState = LinkState.NEW;
 
-    // Messages handed out and not settled yet, by identity: JCSMP messages do not define equality
-    private final Map<XMLMessage, Boolean> unsettled = new IdentityHashMap<>();
-    // Messages whose ack or nack is in progress: a close leaves them to report their own outcome
-    private final Map<XMLMessage, Boolean> settling = new IdentityHashMap<>();
+    // Messages taken from the broker and not settled yet, by identity (JCSMP messages do not define equality), with
+    // their in-progress kind: buffered while a listener's dispatcher holds them, inflight once handed to the
+    // application
+    private final Map<XMLMessage, String> unsettled = new IdentityHashMap<>();
+    // Messages whose ack or nack is in progress, with their kind: a close leaves them to report their own outcome
+    private final Map<XMLMessage, String> settling = new IdentityHashMap<>();
     // Guards unsettled, settling and closed, so a message received while the client closes is either drained or not
     // tracked
     private final Object trackingLock = new Object();
@@ -260,10 +262,20 @@ public final class SolaceEventObserver {
     }
 
     /**
-     * Records one message arriving. It stays in flight until it is settled, unless the API acknowledges it on
-     * delivery or the broker keeps no state for it.
+     * Records one message a client received. It stays in flight until it is settled, unless the API acknowledges it
+     * on delivery or the broker keeps no state for it.
      */
     public void received(XMLMessage message) {
+        received(message, false);
+    }
+
+    /**
+     * Records one message arriving.
+     *
+     * @param buffered whether the connector holds the message before handing it to the application, as a listener's
+     *                 dispatcher queue does; it is buffered until {@link #dispatched}
+     */
+    public void received(XMLMessage message, boolean buffered) {
         if (!enabled || message == null) {
             return;
         }
@@ -271,30 +283,69 @@ public final class SolaceEventObserver {
                 SolaceEventConstants.STAGE_RECEIVED, SolaceEventConstants.OUTCOME_SUCCESS, NONE, NONE, 1);
         SolaceEventMetricsUtil.reportBytesTransferred(destinationContext(), SolaceEventConstants.DIRECTION_INBOUND,
                 payloadSize(message));
+        if (buffered) {
+            // Held by the connector until dispatched; a direct message is tracked too, though never settled
+            track(message, SolaceEventConstants.INPROGRESS_BUFFERED);
+            return;
+        }
         switch (settlement) {
             case ON_DELIVERY -> SolaceEventMetricsUtil.reportEventStage(
                     eventContext(SolaceEventConstants.STAGE_SETTLED), SolaceEventConstants.STAGE_SETTLED,
                     SolaceEventConstants.OUTCOME_ACCEPTED, NONE, handlerName(), 1);
-            case EXPLICIT, TRANSACTED -> track(message);
+            case EXPLICIT, TRANSACTED -> track(message, SolaceEventConstants.INPROGRESS_INFLIGHT);
             default -> {
                 // Direct messages are never settled
             }
         }
     }
 
+    /**
+     * Records a buffered message leaving the listener's dispatcher queue for the application: it is in flight until
+     * settled, or, for a direct message, finished.
+     */
+    public void dispatched(XMLMessage message) {
+        if (!enabled || message == null) {
+            return;
+        }
+        boolean moved = false;
+        boolean finished = false;
+        synchronized (trackingLock) {
+            if (SolaceEventConstants.INPROGRESS_BUFFERED.equals(unsettled.get(message))) {
+                if (settlement == Settlement.NONE) {
+                    unsettled.remove(message);
+                    finished = true;
+                } else {
+                    unsettled.put(message, SolaceEventConstants.INPROGRESS_INFLIGHT);
+                    moved = true;
+                }
+            }
+        }
+        if (moved || finished) {
+            reportInProgress(SolaceEventConstants.INPROGRESS_BUFFERED, -1);
+        }
+        if (moved) {
+            reportInProgress(SolaceEventConstants.INPROGRESS_INFLIGHT, 1);
+        }
+    }
+
     void track(XMLMessage message) {
+        track(message, SolaceEventConstants.INPROGRESS_INFLIGHT);
+    }
+
+    private void track(XMLMessage message, String kind) {
         synchronized (trackingLock) {
             if (closed || unsettled.size() >= SolaceEventConstants.MAX_TRACKED_MESSAGES
-                    || unsettled.put(message, Boolean.TRUE) != null) {
+                    || unsettled.put(message, kind) != null) {
                 return;
             }
         }
-        reportInflight(1);
+        reportInProgress(kind, 1);
     }
 
-    private boolean untrack(XMLMessage message) {
+    // The kind the message was tracked as, or null when it was not tracked
+    private String untrack(XMLMessage message) {
         synchronized (trackingLock) {
-            return unsettled.remove(message) != null;
+            return unsettled.remove(message);
         }
     }
 
@@ -340,8 +391,9 @@ public final class SolaceEventObserver {
             return;
         }
         synchronized (trackingLock) {
-            if (unsettled.remove(message) != null) {
-                settling.put(message, Boolean.TRUE);
+            String kind = unsettled.remove(message);
+            if (kind != null) {
+                settling.put(message, kind);
             }
         }
     }
@@ -374,13 +426,17 @@ public final class SolaceEventObserver {
     }
 
     private String settle(XMLMessage message, String outcome, String reason, Throwable error) {
-        boolean tracked;
+        String kind;
         boolean afterClose;
         synchronized (trackingLock) {
-            // Both maps are checked: the message is in at most one of them
-            tracked = unsettled.remove(message) != null | settling.remove(message) != null;
+            // The message is in at most one of the maps
+            kind = unsettled.remove(message);
+            if (kind == null) {
+                kind = settling.remove(message);
+            }
             afterClose = closed;
         }
+        boolean tracked = kind != null;
         if (!tracked && afterClose) {
             // Closing released this message before its settlement started, so the release is its only outcome
             return null;
@@ -398,7 +454,7 @@ public final class SolaceEventObserver {
                     SolaceEventConstants.REASON_ACK_FAILED, handlerName(), 1);
         }
         if (tracked) {
-            reportInflight(-1);
+            reportInProgress(kind, -1);
         }
         return recorded;
     }
@@ -412,8 +468,10 @@ public final class SolaceEventObserver {
         if (!enabled || message == null) {
             return null;
         }
+        // operation.type names the call made: ackMessage() for an accepted message, settle() otherwise
         SolaceEventMetricsUtil.reportInternalOperationDuration(destinationContext(),
-                SolaceEventConstants.OPERATION_SETTLE, errorType(error), seconds(startNanos));
+                SolaceEventConstants.OUTCOME_ACCEPTED.equals(outcome) ? SolaceEventConstants.OPERATION_ACK
+                        : SolaceEventConstants.OPERATION_NACK, errorType(error), seconds(startNanos));
         return settle(message, outcome, reason, error);
     }
 
@@ -421,23 +479,30 @@ public final class SolaceEventObserver {
      * Records a message settled by the commit or rollback of the transaction it was received in.
      */
     void settledInTransaction(XMLMessage message, String outcome, String reason) {
-        if (!enabled || message == null || settlement != Settlement.TRANSACTED || !untrack(message)) {
+        if (!enabled || message == null || settlement != Settlement.TRANSACTED) {
+            return;
+        }
+        String kind = untrack(message);
+        if (kind == null) {
             return;
         }
         SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                 SolaceEventConstants.STAGE_SETTLED, outcome, reason, handlerName(), 1);
-        reportInflight(-1);
+        reportInProgress(kind, -1);
     }
 
     /**
      * Records a message whose transaction ended with an unknown result: the broker may or may not have committed it,
-     * so it leaves the in-flight count without a settlement outcome.
+     * so it leaves the in-progress count without a settlement outcome.
      */
     void settlementUnknown(XMLMessage message) {
-        if (!enabled || message == null || settlement != Settlement.TRANSACTED || !untrack(message)) {
+        if (!enabled || message == null || settlement != Settlement.TRANSACTED) {
             return;
         }
-        reportInflight(-1);
+        String kind = untrack(message);
+        if (kind != null) {
+            reportInProgress(kind, -1);
+        }
     }
 
     /**
@@ -451,16 +516,26 @@ public final class SolaceEventObserver {
         if (!enabled) {
             return 0;
         }
-        int released;
+        int buffered = 0;
+        int inflight = 0;
         synchronized (trackingLock) {
             closed = true;
-            released = unsettled.size();
+            for (String kind : unsettled.values()) {
+                if (SolaceEventConstants.INPROGRESS_BUFFERED.equals(kind)) {
+                    buffered++;
+                } else {
+                    inflight++;
+                }
+            }
             unsettled.clear();
         }
+        // A direct message has no settlement: it leaves the buffer without an outcome
+        int released = settlement == Settlement.NONE ? 0 : buffered + inflight;
         SolaceEventMetricsUtil.reportEventStage(eventContext(SolaceEventConstants.STAGE_SETTLED),
                 SolaceEventConstants.STAGE_SETTLED, SolaceEventConstants.OUTCOME_RELEASED, NONE, handlerName(),
                 released);
-        reportInflight(-released);
+        reportInProgress(SolaceEventConstants.INPROGRESS_BUFFERED, -buffered);
+        reportInProgress(SolaceEventConstants.INPROGRESS_INFLIGHT, -inflight);
         if (closesLink) {
             linkOwner.linkClosed();
         }
@@ -474,14 +549,14 @@ public final class SolaceEventObserver {
     }
 
     // A delta, not a value: several clients on one destination share the series
-    private void reportInflight(int delta) {
+    private void reportInProgress(String kind, int delta) {
         if (delta == 0) {
             return;
         }
         SolaceEventObserverContext observerContext = destinationContext();
         observerContext.addTag(SolaceEventConstants.TAG_CONSUMER_GROUP, consumerGroup);
         observerContext.addTag(SolaceEventConstants.TAG_DESTINATION_PARTITION, NONE);
-        SolaceEventMetricsUtil.reportInProgress(observerContext, SolaceEventConstants.INPROGRESS_INFLIGHT, delta);
+        SolaceEventMetricsUtil.reportInProgress(observerContext, kind, delta);
     }
 
     /**

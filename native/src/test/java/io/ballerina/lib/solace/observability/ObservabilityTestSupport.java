@@ -106,6 +106,37 @@ public final class ObservabilityTestSupport {
     }
 
     /**
+     * The sum of the {@code event_inprogress} gauges of one kind: {@code buffered} or {@code inflight}.
+     */
+    public static double inProgress(String kind) {
+        double total = 0;
+        for (Metric metric : DefaultMetricRegistry.getInstance().getAllMetrics()) {
+            if (metric instanceof Gauge gauge && SolaceEventConstants.METRIC_INPROGRESS[0].equals(name(metric))
+                    && kind.equals(tag(metric, SolaceEventConstants.TAG_INPROGRESS_KIND))) {
+                total += gauge.getValue();
+            }
+        }
+        return total;
+    }
+
+    /**
+     * How many {@code event_internal_operation_duration_seconds} series of an operation type were recorded since
+     * the last reset: a reset sets every gauge to 0, and a recorded duration is above 0.
+     */
+    public static long internalOperations(String operationType) {
+        long total = 0;
+        for (Metric metric : DefaultMetricRegistry.getInstance().getAllMetrics()) {
+            if (metric instanceof Gauge gauge
+                    && SolaceEventConstants.METRIC_INTERNAL_OPERATION_DURATION[0].equals(name(metric))
+                    && operationType.equals(tag(metric, SolaceEventConstants.TAG_OPERATION_TYPE))
+                    && gauge.getValue() > 0) {
+                total++;
+            }
+        }
+        return total;
+    }
+
+    /**
      * A Ballerina object that keeps native data, as the connector's clients, listeners and Callers do.
      */
     public static BObject nativeDataObject() {

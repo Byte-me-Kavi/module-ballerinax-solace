@@ -26,7 +26,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static io.ballerina.lib.solace.observability.ObservabilityTestSupport.inProgress;
 import static io.ballerina.lib.solace.observability.ObservabilityTestSupport.inflight;
+import static io.ballerina.lib.solace.observability.ObservabilityTestSupport.internalOperations;
 import static io.ballerina.lib.solace.observability.ObservabilityTestSupport.settled;
 import static io.ballerina.lib.solace.observability.SolaceEventConstants.NONE;
 import static org.testng.Assert.assertEquals;
@@ -54,6 +56,69 @@ public class SolaceEventMetricsTest {
 
     private static XMLMessage message() {
         return JCSMPFactory.onlyInstance().createMessage(TextMessage.class);
+    }
+
+    @Test
+    public void testListenerMessageIsBufferedUntilDispatched() {
+        SolaceEventObserver observer = listenerService();
+        XMLMessage message = message();
+        observer.received(message, true);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_BUFFERED), 1.0);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_INFLIGHT), 0.0);
+
+        observer.dispatched(message);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_BUFFERED), 0.0);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_INFLIGHT), 1.0);
+
+        observer.autoSettled(message, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(), null);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_INFLIGHT), 0.0);
+        assertEquals(settled(SolaceEventConstants.OUTCOME_ACCEPTED, NONE), 1);
+    }
+
+    @Test
+    public void testDirectMessageLeavesTheBufferWithoutAnOutcome() {
+        SolaceEventObserver observer = new SolaceEventObserver(true, SolaceEventConstants.TYPE_LISTENER,
+                "tcp://broker:55555", "orders/created", SolaceEventConstants.DESTINATION_KIND_TOPIC, null,
+                SolaceEventObserver.Settlement.NONE);
+        XMLMessage handled = message();
+        XMLMessage dropped = message();
+        observer.received(handled, true);
+        observer.received(dropped, true);
+        observer.dispatched(handled);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_BUFFERED), 1.0);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_INFLIGHT), 0.0);
+
+        // A stop drops the queued direct message: the broker keeps no state for it, so it is not released
+        assertEquals(observer.closed(), 0);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_BUFFERED), 0.0);
+    }
+
+    @Test
+    public void testStopReleasesBufferedAndInflightMessages() {
+        SolaceEventObserver observer = listenerService();
+        XMLMessage queued = message();
+        XMLMessage handled = message();
+        observer.received(queued, true);
+        observer.received(handled, true);
+        observer.dispatched(handled);
+
+        assertEquals(observer.closed(), 2);
+        assertEquals(settled(SolaceEventConstants.OUTCOME_RELEASED, NONE), 2);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_BUFFERED), 0.0);
+        assertEquals(inProgress(SolaceEventConstants.INPROGRESS_INFLIGHT), 0.0);
+    }
+
+    @Test
+    public void testAutoSettlementNamesTheCallMade() {
+        SolaceEventObserver observer = listenerService();
+        XMLMessage acked = message();
+        XMLMessage nacked = message();
+        observer.received(acked, true);
+        observer.received(nacked, true);
+        observer.autoSettled(acked, SolaceEventConstants.OUTCOME_ACCEPTED, NONE, System.nanoTime(), null);
+        observer.autoSettled(nacked, SolaceEventConstants.OUTCOME_RELEASED, NONE, System.nanoTime(), null);
+        assertEquals(internalOperations(SolaceEventConstants.OPERATION_ACK), 1);
+        assertEquals(internalOperations(SolaceEventConstants.OPERATION_NACK), 1);
     }
 
     @Test

@@ -256,13 +256,14 @@ public final class SolaceEventTracingUtil {
                 if (message != null) {
                     spanTags.putAll(deliveryTags(message));
                 }
+                // Span only: the runtime's handler metrics already carry the handler as src_function_name
+                spanTags.put(SolaceEventConstants.TAG_HANDLER_NAME, handlerName);
                 context = new SolaceDeliveryObserverContext(url, vpn, destination, destinationKind, traceContext,
                         spanTags);
             } else {
                 context = new ObserverContext();
             }
             observer.tagRuntimeContext(context, null);
-            context.addTag(SolaceEventConstants.TAG_HANDLER_NAME, handlerName);
             if (record != null) {
                 record.addNativeData(NATIVE_SPAN_CONTEXT, context);
             }
